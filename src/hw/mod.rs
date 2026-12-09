@@ -4,7 +4,9 @@
 //! Hardware access layer. Everything in here talks to real devices.
 
 pub mod amdcpu;
+pub mod amdgpu;
 pub mod aura;
+pub mod gpu;
 pub mod hid;
 pub mod nvml;
 pub mod pawnio;

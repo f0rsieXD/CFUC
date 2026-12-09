@@ -8,7 +8,8 @@ use crate::config::{Calibration, Category, Config, FanConfig, FanMode, Profile};
 use crate::curve::{self, Shaper, Thermal};
 use crate::anticheat;
 use crate::hw::pawnio::{self, PawnIo};
-use crate::hw::{amdcpu, hid, nvml, superio, sysinfo};
+use crate::hw::gpu::{GpuDesc, GpuReadings, Gpus};
+use crate::hw::{amdcpu, hid, superio, sysinfo};
 use crate::takeover::{self, Conflict, Kind};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -41,6 +42,8 @@ pub struct FanState {
     pub curve_temp: Option<f32>,
     /// Times another program changed this fan while we controlled it.
     pub contention: u32,
+    /// Why the graphics driver refused the last speed request, in plain words.
+    pub problem: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -71,7 +74,8 @@ pub struct SystemSummary {
     /// Installed PawnIO version, when it can be read.
     pub pawnio_version: Option<String>,
     pub chips: Vec<superio::ChipInfo>,
-    pub gpus: Vec<String>,
+    /// Every graphics card found, whoever made it (discrete cards first).
+    pub gpus: Vec<GpuDesc>,
     pub hid: Vec<hid::HidInfo>,
     /// Problems found while scanning, in plain words.
     pub notes: Vec<String>,
@@ -302,6 +306,8 @@ struct FanRt {
     /// Duty the motherboard chose on its own before we touched anything.
     bios_duty: Option<f32>,
     kick_until: Option<Instant>,
+    /// The graphics driver's refusal of the last speed request, shown on the fan's tile.
+    problem: Option<String>,
 }
 
 struct Calib {
@@ -318,7 +324,7 @@ struct Engine {
     tx: mpsc::Sender<Cmd>,
     sio: Option<superio::Nct67xx>,
     cpu: Option<amdcpu::AmdCpu>,
-    gpu: Option<nvml::Nvml>,
+    gpu: Option<Gpus>,
     system: Arc<SystemSummary>,
     fans: Vec<FanRt>,
     last_sio: Option<superio::SioReadings>,
@@ -447,6 +453,25 @@ impl Engine {
             let _ = std::fs::remove_file(&path);
         }
         restored
+    }
+
+    /// Name shown for a graphics card's temperature: plain "GPU" when there is
+    /// only one, otherwise the card's own short name.
+    fn gpu_label(&self, i: usize) -> String {
+        match self.gpu.as_ref() {
+            Some(g) if g.gpus.len() > 1 => g.gpus.get(i).map_or_else(|| format!("GPU {}", i + 1), GpuDesc::short_name),
+            _ => "GPU".into(),
+        }
+    }
+
+    fn gpu_is_integrated(&self, i: usize) -> bool {
+        self.gpu.as_ref().and_then(|g| g.gpus.get(i)).is_some_and(|d| d.integrated)
+    }
+
+    /// The processor's own graphics stay out of the dashboard tiles when a real
+    /// card is present (they remain available as a curve input).
+    fn gpu_is_primary(&self, i: usize) -> bool {
+        !self.gpu_is_integrated(i) || self.gpu.as_ref().is_some_and(|g| g.gpus.iter().all(|d| d.integrated))
     }
 
     fn say(&mut self, text: impl Into<String>) {
@@ -638,15 +663,13 @@ impl Engine {
             );
         }
 
-        match nvml::Nvml::open() {
-            Ok(n) => {
-                summary.gpus = n.gpus.iter().map(|g| g.name.clone()).collect();
-                if !n.can_control() {
-                    summary.notes.push("The NVIDIA driver does not expose fan control".into());
-                }
-                self.gpu = Some(n);
-            }
-            Err(e) => summary.notes.push(e),
+        // Graphics cards: NVIDIA through NVML, AMD through ADLX. Both are read-only
+        // sensors until a fan is told otherwise.
+        let (gpus, gpu_notes) = Gpus::open();
+        summary.notes.extend(gpu_notes);
+        if !gpus.is_empty() {
+            summary.gpus = gpus.gpus.clone();
+            self.gpu = Some(gpus);
         }
 
         // Build the fan list.
@@ -665,17 +688,22 @@ impl Engine {
                     contention: 0,
                     bios_duty: None,
                     kick_until: None,
+                    problem: None,
                 });
             }
         }
         if let Some(gpu) = &self.gpu {
             for (g, card) in gpu.gpus.iter().enumerate() {
-                let short = card.name.replace("NVIDIA GeForce ", "").replace("NVIDIA ", "");
+                let short = card.short_name();
                 for f in 0..card.fan_count {
                     fans.push(FanRt {
                         id: format!("gpu{g}:{f}"),
                         origin: Origin::Gpu { gpu: g, fan: f },
-                        hw_label: format!("{short} fan {}", f + 1),
+                        hw_label: if card.can_control {
+                            format!("{short} fan {}", f + 1)
+                        } else {
+                            format!("{short} fan {} · monitor only", f + 1)
+                        },
                         duty_min: card.duty_range.0,
                         shaper: Shaper::default(),
                         last_cmd: None,
@@ -683,6 +711,7 @@ impl Engine {
                         contention: 0,
                         bios_duty: None,
                         kick_until: None,
+                        problem: None,
                     });
                 }
             }
@@ -1018,6 +1047,7 @@ impl Engine {
         for f in &mut self.fans {
             f.last_cmd = None;
             f.kick_until = None;
+            f.problem = None;
             f.shaper.reset();
         }
         self.sio = None;
@@ -1052,16 +1082,16 @@ impl Engine {
     /// through NVIDIA's own library) and nothing else. No fan is written and no
     /// PawnIO call is made.
     fn tick_paused(&mut self) {
-        let gpu_r: Vec<nvml::GpuReadings> =
+        let gpu_r: Vec<GpuReadings> =
             self.gpu.as_ref().map(|g| (0..g.gpus.len()).map(|i| g.read(i)).collect()).unwrap_or_default();
         let mut temps = Vec::new();
         for (i, r) in gpu_r.iter().enumerate() {
             temps.push(TempState {
                 id: format!("gpu{i}"),
-                label: if gpu_r.len() > 1 { format!("GPU {}", i + 1) } else { "GPU".into() },
+                label: self.gpu_label(i),
                 kind: TempKind::Gpu,
                 value: r.temp,
-                primary: true,
+                primary: self.gpu_is_primary(i),
             });
         }
         let fans: Vec<FanState> = self
@@ -1087,6 +1117,7 @@ impl Engine {
                     duty_min: f.duty_min,
                     curve_temp: None,
                     contention: f.contention,
+                    problem: None,
                 }
             })
             .collect();
@@ -1125,7 +1156,7 @@ impl Engine {
         // ---- read everything -------------------------------------------------
         let cpu_raw = self.cpu.as_ref().and_then(|c| c.temperature());
         let cpu_temp = self.hold("cpu", cpu_raw);
-        let gpu_r: Vec<nvml::GpuReadings> =
+        let gpu_r: Vec<GpuReadings> =
             self.gpu.as_ref().map(|g| (0..g.gpus.len()).map(|i| g.read(i)).collect()).unwrap_or_default();
         let sio_fresh = self.sio.as_mut().and_then(|s| s.update());
         let sio_ok = sio_fresh.is_some();
@@ -1149,8 +1180,9 @@ impl Engine {
         for (i, r) in gpu_r.iter().enumerate() {
             let id = format!("gpu{i}");
             let value = self.hold(&id, r.temp);
-            let label = if gpu_r.len() > 1 { format!("GPU {}", i + 1) } else { "GPU".into() };
-            temps.push(TempState { id, label, kind: TempKind::Gpu, value, primary: true });
+            let label = self.gpu_label(i);
+            let primary = self.gpu_is_primary(i);
+            temps.push(TempState { id, label, kind: TempKind::Gpu, value, primary });
         }
         if let Some(r) = &self.last_sio {
             for (key, label, t) in &r.temps {
@@ -1247,7 +1279,12 @@ impl Engine {
         }
 
         // ---- decide ------------------------------------------------------------------
-        let gpu_hot = gpu_r.iter().any(|r| r.temp.is_some_and(|t| t >= GPU_CRITICAL));
+        // The processor's own graphics report their temperature too; it follows the
+        // CPU and must not push the graphics card's fans to full speed.
+        let gpu_hot = gpu_r
+            .iter()
+            .enumerate()
+            .any(|(i, r)| !self.gpu_is_integrated(i) && r.temp.is_some_and(|t| t >= GPU_CRITICAL));
         let cpu_hot = cpu_temp.is_some_and(|t| t >= limit - 2.0);
         let mut failsafe: Option<String> = None;
         let calib_duty = self.calib.as_ref().map(|c| CAL_STEPS[c.step]);
@@ -1392,17 +1429,30 @@ impl Engine {
                 }
                 Origin::Gpu { gpu, fan } => {
                     let Some(nv) = self.gpu.as_mut() else { continue };
+                    // A card whose driver only reports (no fan control) is never written to.
+                    if nv.gpus.get(gpu).is_some_and(|d| !d.can_control) {
+                        continue;
+                    }
                     match *target {
                         // 0 % means "let the card use its own zero-RPM mode".
                         Some(duty) if duty >= 1.0 => {
                             let raw = duty.round() as u8;
                             let stale = now.duration_since(f.last_write) >= Duration::from_secs(5);
-                            if (f.last_cmd != Some(raw) || stale) && nv.set_duty(gpu, fan, duty).is_ok() {
-                                f.last_cmd = Some(raw);
-                                f.last_write = now;
+                            if f.last_cmd != Some(raw) || stale {
+                                match nv.set_duty(gpu, fan, duty) {
+                                    Ok(()) => {
+                                        f.last_cmd = Some(raw);
+                                        f.last_write = now;
+                                        f.problem = None;
+                                    }
+                                    // The backend waits before it tries again; the reason
+                                    // stays on the fan's tile until a request works.
+                                    Err(why) => f.problem = Some(why),
+                                }
                             }
                         }
                         _ => {
+                            f.problem = None;
                             if nv.is_controlled(gpu, fan) && nv.restore(gpu, fan) {
                                 f.last_cmd = None;
                             }
@@ -1447,6 +1497,7 @@ impl Engine {
                     duty_min: f.duty_min,
                     curve_temp: *curve_temp,
                     contention: f.contention,
+                    problem: f.problem.clone(),
                 }
             })
             .collect();

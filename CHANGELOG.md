@@ -2,6 +2,26 @@
 
 All notable changes to CFUC are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.1.1] - 2026-12-09
+
+AMD graphics card support. It is new and **unverified on real hardware**; see the README section "AMD graphics cards".
+
+### Added
+- **AMD Radeon graphics cards.** CFUC now finds Radeon cards through AMD's ADLX interface (installed with the Radeon driver) and shows their temperature, hotspot temperature, load, power and fan speed next to NVIDIA cards. A card's fan can be put on Automatic, a fixed speed or a temperature curve like any other fan. Because current Radeon drivers only accept fan curves, a fixed speed is a flat curve with a safety ramp to full speed at the hot end; Zero-RPM mode is switched off while CFUC holds the fan, and the original curve and Zero-RPM setting are put back afterwards (and recorded in `fan-restore-amd.json` in case CFUC is killed). The processor's integrated graphics are listed but have no fan to control.
+- `cfuc-diag gpu` prints everything the NVIDIA and AMD drivers report about each card (read-only), for bug reports.
+- `tools/check-adlx.ps1` compares the ADLX interface declarations with AMD's SDK headers.
+- When a graphics driver refuses a fan speed, the reason is now shown on the fan's tile and in the copied system information, instead of the fan silently staying where it was.
+- A README section, "AMD graphics cards", describing what CFUC tries on a Radeon card, what can stop it, and how to report results.
+
+### Changed
+- Graphics cards of every make are handled by one shared layer; the NVIDIA code path is unchanged. With more than one graphics card, temperature tiles are named after the card instead of "GPU 1", "GPU 2", and when a discrete card is present the processor's integrated graphics are kept off the dashboard (they stay available as a curve input and no longer count toward the graphics card's full-speed safety rule).
+- A graphics card whose driver offers no fan control is never written to.
+- The "no NVIDIA driver found (nvml.dll missing)" note is no longer shown when an AMD card was found; if no graphics driver is found at all, one note says so.
+
+### Known limitations
+- AMD support has **not been run on a real Radeon card yet**. It was written from AMD's public SDK and tested against a simulated driver. Reports are welcome.
+- Drivers that predate ADLX are not covered.
+
 ## [0.1.0] - 2026-12-09
 
 First public release.

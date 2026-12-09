@@ -4,6 +4,7 @@
 //! Command line diagnostics.
 //!
 //!   cfuc-diag scan                     full hardware report (read-only)
+//!   cfuc-diag gpu                      graphics cards only: NVIDIA and AMD (read-only)
 //!   cfuc-diag watch [seconds]          raw readings once a second (read-only)
 //!   cfuc-diag engine [seconds]         run the engine without controlling anything
 //!   cfuc-diag fan <id> <duty> [secs]   hold one fan at a fixed duty, then hand it back
@@ -18,7 +19,7 @@
 
 use cfuc::config::{Config, Effect, FanMode, Profile};
 use cfuc::engine::{self, Cmd, Snapshot};
-use cfuc::hw::{amdcpu, aura, hid, nvml, pawnio::PawnIo, smbus, superio, sysinfo};
+use cfuc::hw::{amdcpu, aura, gpu::Gpus, hid, pawnio::PawnIo, smbus, superio, sysinfo};
 use cfuc::{lighting, takeover};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -28,6 +29,7 @@ fn main() {
     let num = |i: usize, default: u64| args.get(i).and_then(|s| s.parse().ok()).unwrap_or(default);
     match args.first().map(String::as_str) {
         Some("scan") | None => scan(),
+        Some("gpu") => graphics(),
         Some("watch") => watch(num(1, 5) as u32),
         Some("engine") => run_engine(Config::default(), num(1, 5), |_, _| {}),
         Some("fan") => {
@@ -368,23 +370,8 @@ fn scan() {
         }
     }
 
-    println!("\n== NVIDIA ==");
-    match nvml::Nvml::open() {
-        Ok(n) => {
-            println!("fan control available: {}", n.can_control());
-            for (i, g) in n.gpus.iter().enumerate() {
-                let r = n.read(i);
-                println!(
-                    "gpu {i}: {} | fans {} | duty range {:?} | temp {:?} load {:?} power {:?}",
-                    g.name, g.fan_count, g.duty_range, r.temp, r.load, r.power_w
-                );
-                for (f, (duty, rpm)) in r.fans.iter().enumerate() {
-                    println!("  fan {f}: duty {duty:?} rpm {rpm:?}");
-                }
-            }
-        }
-        Err(e) => println!("unavailable: {e}"),
-    }
+    println!("\n== Graphics cards ==");
+    graphics();
 
     println!("\n== HID devices ==");
     let devices = hid::enumerate();
@@ -443,11 +430,39 @@ fn scan() {
     }
 }
 
+/// Everything the graphics drivers (NVIDIA's NVML, AMD's ADLX) say about each
+/// card. Read-only: no fan is touched.
+fn graphics() {
+    let (gpus, notes) = Gpus::open();
+    for n in &notes {
+        println!("note: {n}");
+    }
+    if gpus.is_empty() {
+        println!("no graphics card could be read");
+        return;
+    }
+    for line in gpus.report() {
+        println!("{line}");
+    }
+    println!("\nin CFUC's numbering:");
+    for (i, g) in gpus.gpus.iter().enumerate() {
+        println!(
+            "  gpu{i}: {} | {:?} | {} | fans {} | control {} | verified on real hardware {}",
+            g.name,
+            g.vendor,
+            if g.integrated { "integrated" } else { "discrete" },
+            g.fan_count,
+            g.can_control,
+            g.verified
+        );
+    }
+}
+
 fn watch(seconds: u32) {
     let cpu_id = amdcpu::cpuid();
     let cpu = amdcpu::AmdCpu::open(&cpu_id).ok();
     let mut sio = superio::detect().driver;
-    let gpu = nvml::Nvml::open().ok();
+    let gpu = Some(Gpus::open().0).filter(|g| !g.is_empty());
     for _ in 0..seconds {
         let mut line = String::new();
         if let Some(t) = cpu.as_ref().and_then(|c| c.temperature()) {

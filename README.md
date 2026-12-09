@@ -34,7 +34,7 @@
 ## Download and install
 
 1. Open the [**Releases**](https://github.com/f0rsieXD/CFUC/releases) page and download **`CFUC-Setup-<version>.exe`**. (There is also a `portable.zip` with the program and no installer.)
-2. *Optional but recommended:* check the download. In PowerShell run `Get-FileHash .\CFUC-Setup-0.1.0.exe -Algorithm SHA256` and compare the result with `SHA256SUMS.txt` on the release page.
+2. *Optional but recommended:* check the download. In PowerShell run `Get-FileHash .\CFUC-Setup-0.1.1.exe -Algorithm SHA256` and compare the result with `SHA256SUMS.txt` on the release page.
 3. Run the installer. **Windows SmartScreen may say "unknown publisher"**: CFUC is not code-signed yet (see [the note on antivirus warnings](#antivirus-and-smartscreen-warnings)). Choose *More info -> Run anyway*.
 4. For motherboard fans and the CPU temperature CFUC needs the free **[PawnIO](https://pawnio.eu) driver**. It is separate software and is not bundled. The last page of the installer offers to install it for you with `winget`; you can also run `winget install namazso.PawnIO` yourself.
 5. Start CFUC. On first start the Dashboard walks you through three steps:
@@ -58,7 +58,8 @@ To uninstall, use *Settings -> Apps -> Computer Fan Universal Controller*. The u
 | Nuvoton NCT6791D, 6792D, 6793D, 6795D, 6796D, 6796D-R, 6797D, 6798D | Supported with the same register map, **not verified**; shown as "untested model" |
 | ITE IT86xx / IT87xx (many Gigabyte boards), Fintek, other Nuvoton families | Detected and named, but fans are **not** controlled |
 | **NVIDIA** graphics cards | Supported through the driver's NVML interface, **verified** on an RTX 3080 |
-| AMD and Intel graphics cards | Not supported |
+| **AMD Radeon** graphics cards | Temperature, hotspot, load, power and fan speed, plus fan control, through the ADLX interface of current Radeon drivers. **Not verified**: written from AMD's public SDK and tested against a simulated driver only, because the author has no Radeon card. See [AMD graphics cards](#amd-graphics-cards-possible-detection-and-function-support) and please report your results. |
+| Intel graphics cards | Not supported |
 | **AMD Ryzen** CPU temperature (family 17h and newer) | Supported, **verified** on a Ryzen 9 7900X |
 | Intel CPU temperature | Not supported |
 | **ASUS Aura** USB motherboard controller (onboard LEDs, 12 V RGB and ARGB headers) | Supported. Implemented from OpenRGB's published protocol; the controller accepts the commands on the author's board. Reports from other boards are very welcome. |
@@ -66,6 +67,50 @@ To uninstall, use *Settings -> Apps -> Computer Fan Universal Controller*. The u
 | USB fan hubs, AIO controllers, keyboards, mice, other RGB devices | Listed by the scan, no drivers yet |
 
 The Devices page shows exactly what CFUC found on your PC and why something is not controllable.
+
+## AMD graphics cards: possible detection and function support
+
+> **Status: not verified.** This support (new in 0.1.1) was written from AMD's public ADLX SDK and tested only against a simulated driver, because the project has no Radeon card. It exists because a tester with a Radeon card found that CFUC 0.1.0 saw no graphics card at all. *Possible* here means what CFUC will try on a Radeon card; it is not a promise that it works on yours. **Please report what you see** (see the end of this section).
+
+### What CFUC tries to detect
+
+- **Radeon graphics cards**, discrete and integrated (the graphics of a Ryzen processor), through `amdadlx64.dll`. That library is part of the **AMD Software: Adrenalin Edition** driver and sits in `C:\Windows\System32`; CFUC does not ship it and needs nothing else installed.
+- NVIDIA and AMD cards can be present together; each is named on the Devices page, the dashboard and in the system information.
+- With no AMD driver, CFUC stays quiet about AMD. If it finds no graphics driver of either make, one note on the Devices page says so.
+
+### What CFUC tries to do with it
+
+| Function | What to expect |
+| --- | --- |
+| **Readings** | Temperature, hotspot temperature, load, power (board power when the card reports it) and fan speed in RPM. |
+| **Fan control** | Automatic, a fixed speed, or a temperature curve, like any other fan, **if the card and its driver allow manual fan tuning**. Not every card or driver does; those fans are shown as "monitor only". |
+| **Safety** | The same rules as for NVIDIA: a discrete card's fans go to full speed at 88 °C whatever the curve says, and everything is handed back when CFUC quits or pauses for an anti-cheat. |
+| **Integrated Radeon graphics** | Listed with the readings the driver gives, but they have no fan to control. When a discrete card is present they are not used as the dashboard's graphics card and do not trigger the 88 °C rule. |
+
+### How Radeon fan control works
+
+Current Radeon drivers do not take "40 %" as a fan speed; they only take a fan *curve* (about five temperature and speed points). CFUC therefore holds a fixed speed with a **flat curve** at that speed, ending in a ramp to full fan speed at the hot end, so the card still speeds its fan up on its own if it gets hot, even if CFUC is force-closed. In detail:
+
+- While CFUC holds a fan it switches the card's **Zero-RPM** mode off (the card would otherwise keep the fan stopped at low temperatures), and when it lets go it puts back the original curve and the original Zero-RPM setting.
+- The original is written to `%APPDATA%\CFUC\fan-restore-amd.json` *before* anything is changed, so a force-closed CFUC is undone on its next start. If that record is missing, CFUC falls back to the driver's own default curve.
+- CFUC **never resets the card to factory settings**, so your overclock and undervolt stay.
+- Fan speeds are rounded to steps of 2 %. CFUC checks the curve every 10 seconds and writes it again if another program changed it; if the driver keeps refusing, it backs off for 30 seconds and shows the reason on the fan's tile.
+
+### What can stop it from working
+
+- **No ADLX in the driver.** Drivers older than ADLX, and PCs without AMD's driver, are not covered. CFUC then reports no AMD graphics card.
+- **Automatic tuning is on in AMD Software.** The driver then refuses manual curves and CFUC says: reset tuning in AMD Software (*Performance > Tuning*) to allow fan control.
+- **Another tuning program** (AMD Software itself, MSI Afterburner and the like) editing the same fan. Use only one of them on the card's fan.
+- **The card does not offer manual fan tuning.** Readings still work.
+
+### Helping to verify it
+
+If you have a Radeon card, a short report is the most useful thing you can send:
+
+1. Open **About**, press **Copy system info**, and look at the *Graphics* and *Graphics card fans* lines. Or run `cfuc-diag gpu` from an administrator prompt in `C:\Program Files\CFUC`: it prints everything the AMD driver reports, read-only.
+2. Open a [hardware report](https://github.com/f0rsieXD/CFUC/issues/new?template=hardware_report.yml), paste the text, and tick only what you actually saw working. Reports that it works are just as valuable as bug reports.
+
+If you try fan control, watch the card's RPM on the dashboard, and leave the other fans' curves alone until you have seen the card respond and hand its fan back correctly.
 
 ## Safety
 
@@ -90,7 +135,7 @@ CFUC writes to hardware registers, so it is built to fail safe:
 **What CFUC does**
 
 - It watches (once a second, by program and service name only, all locally) for Riot Vanguard (`vgc`; VALORANT and League of Legends), Easy Anti-Cheat, BattlEye, FACEIT's anti-cheat and EA's anti-cheat service. You can add any other program name in *Settings -> Anti-cheat compatibility*.
-- When one is running, CFUC **hands every fan back** to the BIOS or the graphics card, **closes every connection it has to the PawnIO driver** and stops reading or writing hardware. Only the graphics card's temperature and fan speed are still read, through NVIDIA's own NVML library, which is read-only.
+- When one is running, CFUC **hands every fan back** to the BIOS or the graphics card, **closes every connection it has to the PawnIO driver** and stops reading or writing hardware. Only the graphics card's temperature and fan speed are still read, through the graphics driver's own library (NVIDIA's NVML or AMD's ADLX), which is read-only.
 - About 10 seconds after the anti-cheat is gone it takes control again. If CFUC itself starts while an anti-cheat is already running, it starts paused and never opens the driver.
 - You can pause by hand at any time (*Pause now* in Settings, or *Pause / resume for gaming* in the tray menu). Pausing is on by default and can be switched off.
 - CFUC never touches game processes or memory, and it does not inject anything into any program.
@@ -136,6 +181,7 @@ CFUC.exe --enable-autostart / --disable-autostart
 
 ```
 cfuc-diag scan                     full hardware report (read-only)
+cfuc-diag gpu                      graphics cards only, NVIDIA and AMD (read-only)
 cfuc-diag watch [seconds]          raw readings once a second
 cfuc-diag engine [seconds]         run the engine without controlling anything
 cfuc-diag fan <id> <duty> [secs]   hold one fan at a duty, then hand it back
@@ -175,7 +221,7 @@ src/takeover.rs     other fan / RGB software: detect, stop, restore
 src/anticheat.rs    detects running anti-cheat software so the engine can step aside
 src/autostart.rs    Task Scheduler entry;  src/shell.rs  tray icon, show / quit requests
 src/config.rs       settings file (%APPDATA%\CFUC\config.json)
-src/hw/             PawnIO bridge, Super I/O, NVML, CPU, HID, Aura, SMBus
+src/hw/             PawnIO bridge, Super I/O, graphics cards (NVML, ADLX), CPU, HID, Aura, SMBus
 src/ui/             theme, widgets, pages (Dashboard, Cooling, Lighting, Devices, Settings, About)
 assets/pawnio/      signed PawnIO modules (LpcIO, AMDFamily17, SmbusPIIX4) and their provenance
 assets/logo/        the logo (SVG, PNG, ICO, raw icon pixels);  tools/make-logo.ps1 regenerates it

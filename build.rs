@@ -5,7 +5,7 @@ use embed_manifest::manifest::{ActiveCodePage, DpiAwareness, ExecutionLevel};
 use embed_manifest::{embed_manifest, new_manifest};
 
 fn main() {
-    // Hardware access (PawnIO, service control, NVML fan writes) needs an
+    // Hardware access (PawnIO, service control, graphics-card fan writes) needs an
     // elevated token, so the executable asks for one up front.
     if std::env::var_os("CARGO_CFG_WINDOWS").is_some() {
         embed_manifest(

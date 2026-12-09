@@ -3,6 +3,7 @@
 
 //! NVIDIA GPU sensors and fan control through NVML (ships with the driver).
 
+use super::gpu::{GpuBackend, GpuDesc, GpuReadings, Vendor};
 use super::win::wide;
 use std::ffi::{c_char, c_void, CStr};
 use std::ptr::null_mut;
@@ -53,15 +54,6 @@ unsafe fn sym<T>(lib: HMODULE, name: &[u8]) -> Option<T> {
     Some(std::mem::transmute_copy(&p))
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct GpuReadings {
-    pub temp: Option<f32>,
-    pub load: Option<f32>,
-    pub power_w: Option<f32>,
-    /// Per fan: (duty %, rpm)
-    pub fans: Vec<(Option<f32>, Option<u32>)>,
-}
-
 pub struct Gpu {
     dev: Dev,
     pub name: String,
@@ -74,6 +66,7 @@ pub struct Gpu {
 pub struct Nvml {
     api: Api,
     pub gpus: Vec<Gpu>,
+    descs: Vec<GpuDesc>,
 }
 
 // NVML is thread safe; the device pointers are opaque tokens.
@@ -158,7 +151,22 @@ impl Nvml {
                 }
             }
         }
-        Ok(Self { api, gpus })
+        let can_control = api.set_fan_speed.is_some() && api.set_default.is_some();
+        let descs = gpus
+            .iter()
+            .map(|g| GpuDesc {
+                name: g.name.clone(),
+                vendor: Vendor::Nvidia,
+                api: "NVIDIA driver interface (NVML)",
+                fan_count: g.fan_count,
+                duty_range: g.duty_range,
+                integrated: false,
+                can_control: can_control && g.fan_count > 0,
+                verified: true,
+                note: String::new(),
+            })
+            .collect();
+        Ok(Self { api, gpus, descs })
     }
 
     pub fn can_control(&self) -> bool {
@@ -266,6 +274,51 @@ impl Nvml {
                 self.restore(gpu, fan);
             }
         }
+    }
+}
+
+impl GpuBackend for Nvml {
+    fn gpus(&self) -> &[GpuDesc] {
+        &self.descs
+    }
+    fn read(&self, gpu: usize) -> GpuReadings {
+        Nvml::read(self, gpu)
+    }
+    fn set_duty(&mut self, gpu: usize, fan: u32, duty: f32) -> Result<(), String> {
+        Nvml::set_duty(self, gpu, fan, duty).map_err(|code| match code {
+            // Not an NVML answer: the entry point or the card is missing.
+            u32::MAX => "the NVIDIA driver does not offer fan control for this card".to_string(),
+            code => format!("the NVIDIA driver refused the fan speed (code {code})"),
+        })
+    }
+    fn is_controlled(&self, gpu: usize, fan: u32) -> bool {
+        Nvml::is_controlled(self, gpu, fan)
+    }
+    fn restore(&mut self, gpu: usize, fan: u32) -> bool {
+        Nvml::restore(self, gpu, fan)
+    }
+    fn force_default(&mut self, gpu: usize, fan: u32) -> bool {
+        Nvml::force_default(self, gpu, fan)
+    }
+    fn controlled(&self) -> Vec<(usize, u32)> {
+        Nvml::controlled(self)
+    }
+    fn restore_all(&mut self) {
+        Nvml::restore_all(self)
+    }
+    fn report(&self) -> Vec<String> {
+        let mut out = vec![format!("NVIDIA driver interface (NVML): fan control available: {}", self.can_control())];
+        for (i, g) in self.gpus.iter().enumerate() {
+            let r = Nvml::read(self, i);
+            out.push(format!(
+                "  gpu {i}: {} | fans {} | duty range {:?} | temp {:?} load {:?} power {:?}",
+                g.name, g.fan_count, g.duty_range, r.temp, r.load, r.power_w
+            ));
+            for (f, (duty, rpm)) in r.fans.iter().enumerate() {
+                out.push(format!("    fan {f}: duty {duty:?} rpm {rpm:?}"));
+            }
+        }
+        out
     }
 }
 

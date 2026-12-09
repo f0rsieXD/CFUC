@@ -10,6 +10,7 @@ use crate::autostart;
 use crate::config::{builtin_palettes, Category, Config, Effect, FanMode, Palette, Profile, ZoneConfig};
 use crate::curve::{self, Thermal};
 use crate::engine::{self, Cmd, FanState, Origin, Shared, Snapshot, TempKind, TempState};
+use crate::hw::gpu::Vendor;
 use crate::hw::{aura, hid};
 use crate::rgb;
 use crate::takeover::{self, Kind};
@@ -282,6 +283,10 @@ fn fan_tile(ui: &mut Ui, cfg: &Config, f: &FanState, paused: bool) -> bool {
             });
             let w = ui.available_width();
             bar(ui, f.duty.unwrap_or(0.0) / 100.0, vec2(w, 6.0), mode_color);
+            if let Some(why) = &f.problem {
+                // The driver refused the speed CFUC asked for: say why, in the tile itself.
+                ui.add(egui::Label::new(RichText::new(why).size(12.0).color(WARN)).wrap());
+            }
         });
     let resp = inner.response.interact(Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
     if resp.hovered() || resp.has_focus() {
@@ -1071,7 +1076,15 @@ pub fn devices(ui: &mut Ui, st: &mut UiState, cfg: &mut Config, snap: &Snapshot,
                 kv(ui, "Motherboard", &sys.board);
                 kv(ui, "BIOS", &sys.bios);
                 kv(ui, "Processor", &format!("{} (limit {:.0} °C)", sys.cpu, sys.cpu_limit));
-                kv(ui, "Graphics", &if sys.gpus.is_empty() { "No supported graphics card".to_string() } else { sys.gpus.join(", ") });
+                kv(
+                    ui,
+                    "Graphics",
+                    &if sys.gpus.is_empty() {
+                        "No supported graphics card".to_string()
+                    } else {
+                        sys.gpus.iter().map(|g| g.name.as_str()).collect::<Vec<_>>().join(", ")
+                    },
+                );
                 kv(ui, "Memory", &sys.memory.join(", "));
                 ui.label(dim("Hardware driver"));
                 if sys.driver_ok {
@@ -1110,9 +1123,17 @@ pub fn devices(ui: &mut Ui, st: &mut UiState, cfg: &mut Config, snap: &Snapshot,
             }
             for g in &sys.gpus {
                 ui.horizontal(|ui| {
-                    pill(ui, "Supported", ACCENT);
-                    ui.label(g);
-                    ui.label(small_dim("NVIDIA driver interface"));
+                    match (g.can_control, g.verified) {
+                        (true, true) => pill(ui, "Supported", ACCENT),
+                        (true, false) => pill(ui, "Supported, not yet tested on this model", WARN),
+                        _ => pill(ui, "Monitor only", TEXT_DIM),
+                    };
+                    ui.label(&g.name);
+                    let mut detail = g.api.to_string();
+                    if !g.note.is_empty() {
+                        detail += &format!(" · {}", g.note);
+                    }
+                    ui.label(small_dim(detail));
                 });
             }
             let headers = snap.fans.iter().filter(|f| matches!(f.origin, Origin::Motherboard(_))).count();
@@ -1496,6 +1517,23 @@ fn system_report(snap: &Snapshot) -> String {
             format!("{} ({state})", c.name)
         })
         .collect();
+    let gpus: Vec<String> = s
+        .gpus
+        .iter()
+        .map(|g| {
+            let state = match (g.can_control, g.verified) {
+                (true, true) => "fan control, verified",
+                (true, false) => "fan control, not yet tested on this model",
+                _ if g.integrated => "integrated, no fan",
+                _ => "monitor only",
+            };
+            let vendor = match g.vendor {
+                Vendor::Nvidia => "NVIDIA",
+                Vendor::Amd => "AMD",
+            };
+            format!("{} ({vendor}, {state})", g.name)
+        })
+        .collect();
     let board_fans: Vec<&FanState> = snap.fans.iter().filter(|f| matches!(f.origin, Origin::Motherboard(_))).collect();
     let board_live = board_fans.iter().filter(|f| f.rpm.is_some_and(|v| v > 0)).count();
     let gpu_fans = snap.fans.len() - board_fans.len();
@@ -1504,7 +1542,7 @@ fn system_report(snap: &Snapshot) -> String {
     let mut out = format!("{} {}\n", project::NAME, project::VERSION);
     out += &format!("Motherboard: {} (BIOS {})\n", s.board, s.bios);
     out += &format!("Processor: {}\n", s.cpu);
-    out += &format!("Graphics: {}\n", join(&s.gpus));
+    out += &format!("Graphics: {}\n", join(&gpus));
     out += &format!("Memory: {}\n", join(&s.memory));
     out += &format!(
         "PawnIO driver: {}{}\n",
@@ -1519,6 +1557,9 @@ fn system_report(snap: &Snapshot) -> String {
     out += &format!("Fan controllers: {}\n", join(&chips));
     out += &format!("Motherboard fan headers: {board_live} of {} report a speed\n", board_fans.len());
     out += &format!("Graphics card fans: {gpu_fans}\n");
+    for f in snap.fans.iter().filter(|f| f.problem.is_some()) {
+        out += &format!("Fan problem ({}): {}\n", f.hw_label, f.problem.as_deref().unwrap_or_default());
+    }
     out += &format!("Other fan/lighting software running: {}\n", join(&running));
     for n in &s.notes {
         out += &format!("Note: {n}\n");
