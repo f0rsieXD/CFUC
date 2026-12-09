@@ -197,10 +197,49 @@ pub trait FanChip {
     fn keep_curve(&mut self, _index: usize, _plan: &smartfan::Plan) -> Result<Vec<smartfan::RegChange>, String> {
         Err("this fan chip has no curve of its own that CFUC can set".into())
     }
-    /// Takes back what [`FanChip::keep_curve`] changed. False if a write failed.
+    /// Takes back what [`FanChip::keep_curve`] or [`FanChip::keep_fan`] changed.
+    /// False if a write failed.
     fn undo_kept(&mut self, _changes: &[smartfan::RegChange]) -> bool {
         true
     }
+    /// How this chip keeps a curve running after CFUC closes, if it can.
+    fn keep_kind(&self) -> KeepKind {
+        KeepKind::None
+    }
+    /// What the firmware has set for each header's own curve, in plain words,
+    /// for the diagnostics tool (read-only). Empty for chips read another way.
+    fn describe_curves(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+    /// For [`KeepKind::Ite`] chips: turns CFUC's setup for each of the given fans
+    /// (header index, setup), which must be under CFUC's control, into the chip's
+    /// own curve and hands the headers to it. The chip's duty cannot be read, so
+    /// the fan's own tachometer is what shows the chip took the curve: a header
+    /// whose fan slows down or stops is put back under CFUC's control. Takes a
+    /// few seconds. Returns, per header, what was changed (so it can be taken
+    /// back) or why nothing was. `record` is handed the registers of every header
+    /// as soon as they are written, before the wait, so that a record exists even
+    /// if CFUC is killed meanwhile (entries for headers that are then put back are
+    /// harmless: only registers still holding the programmed value are touched).
+    fn keep_fans(
+        &mut self,
+        _items: &[(usize, smartfan::FanInput<'_>)],
+        _ctx: &smartfan::KeepContext,
+        _record: &mut dyn FnMut(&[smartfan::RegChange]),
+    ) -> Vec<(usize, Result<Vec<smartfan::RegChange>, String>)> {
+        Vec::new()
+    }
+}
+
+/// The two ways a fan chip can keep following a curve with CFUC closed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KeepKind {
+    #[default]
+    None,
+    /// Nuvoton NCT6798D/NCT6799D: four-point SmartFan IV, which CFUC has read and checked.
+    Nuvoton,
+    /// ITE Smart Guardian: a single ramp, tested on the chip when it is set up. Never tried on real hardware.
+    Ite,
 }
 
 pub struct Detection {
@@ -818,6 +857,9 @@ impl FanChip for Nct67xx {
     }
     fn undo_kept(&mut self, changes: &[smartfan::RegChange]) -> bool {
         Nct67xx::undo_kept(self, changes)
+    }
+    fn keep_kind(&self) -> KeepKind {
+        if Nct67xx::supports_native_curves(self) { KeepKind::Nuvoton } else { KeepKind::None }
     }
 }
 

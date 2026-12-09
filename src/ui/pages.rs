@@ -568,6 +568,11 @@ fn keep_curves_hint(cfg: &Config, snap: &Snapshot) -> String {
         0 => "No motherboard fan is plugged in.".to_string(),
         _ => format!("Right now this covers {keepable} of your {total} motherboard fans."),
     };
+    if snap.system.curve_kind == crate::hw::superio::KeepKind::Ite {
+        return format!(
+            "EXPERIMENTAL, never tried on a real board. Before it quits (or steps aside for an anti-cheat), CFUC sets up the fan chip's own curve for each motherboard fan you have on a curve or a fixed speed: a straight ramp that is meant to be at least as fast as your curve (so it can be louder, not quieter) and never lets the fan stop. Closing takes a few seconds longer, because each fan's speed is checked afterwards and a fan that slows down is handed back instead. Fans on an ITE chip other than the IT8655E count only once \"Allow fan control on untested ITE chips\" is on in Settings. While CFUC is closed nothing watches for overheating or lost sensors. The next time CFUC starts it gives the BIOS curve back first. {now}"
+        );
+    }
     format!(
         "Before it quits (or steps aside for an anti-cheat), CFUC writes a four-point copy of each curve into the fan chip, which then keeps following the temperature by itself. Motherboard fans only; graphics card fans go back to the card's own control. While CFUC is closed nothing watches for overheating or lost sensors. The next time CFUC starts it gives the BIOS curve back first. {now}"
     )
@@ -1597,18 +1602,18 @@ pub fn settings(ui: &mut Ui, st: &mut UiState, cfg: &mut Config, snap: &Snapshot
             card_title(ui, None, "Fan curves after CFUC closes", Some("Keep your curves working while CFUC is not running, for example while you play a game with anti-cheat."));
             if snap.system.native_curves {
                 let hint = keep_curves_hint(cfg, snap);
-        toggle_row(ui, &mut cfg.general.keep_curves_on_exit, "Keep my fan curves running after CFUC closes", &hint);
+                toggle_row(ui, &mut cfg.general.keep_curves_on_exit, "Keep my fan curves running after CFUC closes", &hint);
                 ui.add_space(4.0);
-                ui.add(
-                    egui::Label::new(small_dim(
-                        "How it works: your fan chip (a Nuvoton NCT6798D/NCT6799D) can follow a curve of its own, the same way the BIOS curve works. CFUC reduces each curve to the chip's four points, writes them when you quit and takes the BIOS values back the next time it starts. The chip reads the processor temperature from its own input, which read about 8 degrees below CFUC's figure on the board it was tried on, so CFUC moves the curve down by the difference it sees when it closes (never more than 10 degrees, never upwards). Nothing is written to the BIOS or to flash memory, and a restart of the PC brings the BIOS curve back on its own. This is new and has been tried on one board only, at idle and light load: watch your temperatures the first time.",
-                    ))
-                    .wrap(),
-                );
+                let how = if snap.system.curve_kind == crate::hw::superio::KeepKind::Ite {
+                    "How it works: your fan chip (an ITE IT86xx) has a \"Smart Guardian\" curve of its own: one temperature input, a start temperature, a start speed, a slope and a full-speed temperature. CFUC fits one straight ramp to each curve that is never slower than the curve (its slope is made deliberately steeper than the chip's documentation calls for, because the chip's own output cannot be read back) and never lets the fan stop. The chip follows the temperature input the BIOS chose for that header, a board sensor rather than the processor's own, so a curve that follows the processor is moved down by the difference CFUC sees plus 5 degrees, and full speed is set ten degrees under the processor's limit. After switching a fan over, CFUC watches its tachometer for a few seconds and puts back any fan that slowed down or stopped. Nothing is written to flash memory, and a restart of the PC brings the BIOS curve back on its own. Nobody has tried this on a real ITE board yet, the author included: switch it on at your own risk, watch your temperatures the first time, and if you can, run cfuc-diag smartfan and tell us how it went."
+                } else {
+                    "How it works: your fan chip (a Nuvoton NCT6798D/NCT6799D) can follow a curve of its own, the same way the BIOS curve works. CFUC reduces each curve to the chip's four points, writes them when you quit and takes the BIOS values back the next time it starts. The chip reads the processor temperature from its own input, which read about 8 degrees below CFUC's figure on the board it was tried on, so CFUC moves the curve down by the difference it sees when it closes (never more than 10 degrees, never upwards). Nothing is written to the BIOS or to flash memory, and a restart of the PC brings the BIOS curve back on its own. This is new and has been tried on one board only, at idle and light load: watch your temperatures the first time."
+                };
+                ui.add(egui::Label::new(small_dim(how)).wrap());
             } else {
                 ui.add(
                     egui::Label::new(small_dim(
-                        "Your fan chip cannot do this. It needs a Nuvoton NCT6798D or NCT6799D, which is the only chip whose own curve CFUC has read and checked so far.",
+                        "Your fan chip cannot do this. It needs a Nuvoton NCT6798D or NCT6799D, or an ITE IT8613E, IT8620E, IT8625E, IT8628E, IT8655E, IT8665E, IT8686E, IT8688E, IT8689E or IT8696E: the chips whose own curve CFUC knows how to set. Only the Nuvoton one has been read and checked on real hardware.",
                     ))
                     .wrap(),
                 );
@@ -1716,8 +1721,14 @@ pub fn settings(ui: &mut Ui, st: &mut UiState, cfg: &mut Config, snap: &Snapshot
             toggle_row(
                 ui,
                 &mut cfg.general.experimental_mystic_gpu,
-                "Control MSI graphics card lighting (NVIDIA)",
-                "For MSI GeForce cards of the GTX 10 / 16 and RTX 20 / 30 generations that are on OpenRGB's list of working cards (checked by their PCI and MSI subsystem id; no other card or address is ever written to). CFUC reads the lighting chip first, refuses anything that does not look right, shows one static colour (no per-LED effects), never saves anything to the card's memory and puts the card's own lighting back when you switch this off, when an anti-cheat pauses CFUC and when you quit. It uses NVIDIA's NvAPI to reach the card's I2C bus. Close MSI Center, Afterburner, Armoury Crate / Aura Sync and any other lighting program first: they share the card's I2C bus and will overwrite each other. Only one card model has ever been tried, and only the card's registers were checked, not the LEDs by eye: on that PC something else kept changing the card's settings, so it is not confirmed that the LEDs show the colour. RTX 40 / 50 cards use a different controller and Radeon cards (MSI or any other make) need a different interface: neither is driven. Switch it on at your own risk.",
+                "Control MSI graphics card lighting (GeForce and Radeon)",
+                "For MSI cards that are on OpenRGB's list of working cards: GeForce GTX 10 / 16 and RTX 20 / 30, and Radeon RX 5600 XT, RX 6600 to RX 6950 and RX 7900 (checked by their PCI and MSI subsystem id; no other card or address is ever written to). CFUC reads the lighting chip first, refuses anything that does not look right, shows one static colour (no per-LED effects), never saves anything to the card's memory and puts the card's own lighting back when you switch this off, when an anti-cheat pauses CFUC and when you quit. It reaches the card's I2C bus through NVIDIA's NvAPI or AMD's driver library (ADL, installed with the Radeon driver). Close MSI Center, Afterburner, Armoury Crate / Aura Sync and any other lighting program first: they share the card's I2C bus and will overwrite each other. Only one GeForce model has ever been tried, and only the card's registers were checked, not the LEDs by eye; no Radeon has been tried at all. RTX 40 / 50 cards use a different controller and are not driven. Switch it on at your own risk.",
+            );
+            toggle_row(
+                ui,
+                &mut cfg.general.experimental_mystic_gpu_unlisted,
+                "Also try MSI Radeon cards that are not on the list",
+                "Needs the switch above. For an MSI Radeon RX card whose model is not on OpenRGB's list (for example an RX 5700 XT): CFUC reads address 0x68 on the card's I2C bus, the one MSI's lighting chip uses, and only goes on if the answers look exactly like that chip's; otherwise it leaves the card alone. Still a guess about a card nobody has tested, and a card that happens to answer there but is not an MSI lighting chip is the risk. If it works (or does not), please say so in a GitHub issue with the line `cfuc-diag gpulight` prints for your card. Integrated graphics are never touched.",
             );
         });
         ui.add_space(GAP - 8.0);

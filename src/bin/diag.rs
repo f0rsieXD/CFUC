@@ -6,10 +6,13 @@
 //!   cfuc-diag scan                     full hardware report (read-only)
 //!   cfuc-diag gpu                      graphics cards only: NVIDIA and AMD (read-only)
 //!   cfuc-diag mystic                   MSI Mystic Light motherboard controller: reads its configuration (read-only)
-//!   cfuc-diag gpulight [write]         MSI graphics card lighting controller: reads its state (read-only);
-//!                                      with `write`, shows red/green/blue on it and puts the card's lighting back
-//!   cfuc-diag smartfan [seconds]       the fan curve each motherboard fan header runs by itself (read-only);
-//!                                      repeats once a second for the given time
+//!   cfuc-diag gpulight [write] [unlisted]
+//!                                      MSI graphics card lighting controller (NVIDIA and Radeon): lists the cards
+//!                                      with their PCI ids and reads its state (read-only); with `write`, shows
+//!                                      red/green/blue on it and puts the card's lighting back; a card that is
+//!                                      not on the list is written to only with `write unlisted`
+//!   cfuc-diag smartfan [seconds]       the fan curve each motherboard fan header runs by itself (read-only;
+//!                                      Nuvoton and ITE chips); repeats once a second for the given time
 //!   cfuc-diag watch [seconds]          raw readings once a second (read-only)
 //!   cfuc-diag engine [seconds]         run the engine without controlling anything
 //!   cfuc-diag fan <id> <duty> [secs]   hold one fan at a fixed duty, then hand it back
@@ -25,7 +28,7 @@
 use cfuc::config::{Config, Effect, FanMode, Profile};
 use cfuc::engine::{self, Cmd, Snapshot};
 use cfuc::hw::mystic_gpu;
-use cfuc::hw::{amdcpu, aura, gpu::Gpus, hid, mystic, nvapi, pawnio::PawnIo, smbus, superio, sysinfo};
+use cfuc::hw::{adl_i2c, amdcpu, aura, gpu::Gpus, hid, mystic, nvapi, pawnio::PawnIo, smbus, superio, sysinfo};
 use cfuc::{lighting, takeover};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -39,7 +42,7 @@ fn main() {
         Some("mystic") => mystic_report(),
         Some("gpulight") => match args.get(1).map(String::as_str) {
             Some("watch") => gpu_light_watch(num(2, 30)),
-            other => gpu_light(other == Some("write")),
+            _ => gpu_light(args[1..].iter().any(|a| a == "write"), args[1..].iter().any(|a| a == "unlisted")),
         },
         Some("smartfan") => smartfan_report(num(1, 1)),
         Some("watch") => watch(num(1, 5) as u32),
@@ -483,7 +486,8 @@ fn smartfan_report(seconds: u64) {
         let temps: Vec<String> = r.temps.iter().map(|(k, _, t)| format!("{k} {t:.1}C")).collect();
         let tctl = cpu.as_ref().and_then(|c| c.temperature()).map_or("-".to_string(), |t| format!("{t:.1}C"));
         println!("[{tick}] Tctl (what CFUC reads as the CPU temperature) {tctl} | board: {}", temps.join(", "));
-        for i in 0..sio.fan_count() {
+        let own_way = sio.keep_kind() == superio::KeepKind::Ite;
+        for i in 0..if own_way { 0 } else { sio.fan_count() } {
             let Some(n) = sio.read_native(i) else {
                 println!("  {} (index {i}): not readable", sio.pin_name(i));
                 continue;
@@ -497,29 +501,96 @@ fn smartfan_report(seconds: u64) {
                 cfuc::hw::smartfan::describe(&n)
             );
         }
+        for line in sio.describe_curves() {
+            println!("{line}");
+        }
         if tick + 1 < seconds {
             std::thread::sleep(Duration::from_secs(1));
         }
     }
 }
 
+/// A graphics card that may carry MSI's lighting controller, with the way to
+/// reach its I2C line.
+struct LightCard {
+    /// "NVIDIA gpu 0", "Radeon gpu 1"
+    label: String,
+    card: &'static mystic_gpu::Card,
+    /// Not on the built-in list: only read unless asked otherwise.
+    unlisted: bool,
+    open_bus: Box<dyn Fn() -> Box<dyn mystic_gpu::I2cBus + Send>>,
+}
+
+/// Lists every NVIDIA card (NvAPI) and every Radeon card (ADL) with its PCI
+/// identity and returns the ones that may carry the controller. Reads nothing
+/// from any card's I2C line.
+fn light_cards() -> Vec<LightCard> {
+    let mut out = Vec::new();
+    match nvapi::gpus() {
+        Ok(gpus) => {
+            println!("NVIDIA cards through NvAPI: {}", gpus.len());
+            for (i, g) in gpus.into_iter().enumerate() {
+                println!("  gpu {i}: {:04X}:{:04X} subsystem {:04X}:{:04X}", g.vendor, g.device, g.subsystem_vendor, g.subsystem_device);
+                match mystic_gpu::find_card(g.vendor, g.device, g.subsystem_vendor, g.subsystem_device) {
+                    Some(card) => out.push(LightCard {
+                        label: format!("NVIDIA gpu {i}"),
+                        card,
+                        unlisted: false,
+                        open_bus: Box::new(move || Box::new(g.bus())),
+                    }),
+                    None => println!("    not on the list of MSI cards: never touched"),
+                }
+            }
+        }
+        Err(e) => println!("NvAPI: {e}"),
+    }
+    match adl_i2c::gpus() {
+        Ok(gpus) => {
+            println!("AMD cards through ADL: {}", gpus.len());
+            for (i, g) in gpus.into_iter().enumerate() {
+                println!(
+                    "  gpu {i}: {} | {:04X}:{:04X} subsystem {:04X}:{:04X}",
+                    g.name, g.vendor, g.device, g.subsystem_vendor, g.subsystem_device
+                );
+                let listed = mystic_gpu::find_card(g.vendor, g.device, g.subsystem_vendor, g.subsystem_device);
+                let unlisted = || mystic_gpu::unlisted_msi_radeon(g.vendor, g.device, g.subsystem_vendor, g.subsystem_device, &g.name);
+                let (card, is_unlisted) = match (listed, unlisted()) {
+                    (Some(c), _) => (c, false),
+                    (None, Some(c)) => {
+                        println!("    an MSI Radeon that is not on the list (please report the line above if its lighting works)");
+                        (c, true)
+                    }
+                    (None, None) => {
+                        println!("    not an MSI card on the list (or not a discrete Radeon): never touched");
+                        continue;
+                    }
+                };
+                out.push(LightCard {
+                    label: format!("Radeon gpu {i}"),
+                    card,
+                    unlisted: is_unlisted,
+                    open_bus: Box::new(move || Box::new(g.bus())),
+                });
+            }
+        }
+        Err(e) => println!("ADL: {e}"),
+    }
+    out
+}
+
 /// Prints the effect, brightness, speed and first colour of every listed MSI
 /// card twice a second, to show how steady the controller's answers are.
 /// Read-only.
 fn gpu_light_watch(seconds: u64) {
-    let Ok(gpus) = nvapi::gpus() else { return println!("NvAPI is not available") };
-    let listed: Vec<_> = gpus
-        .into_iter()
-        .filter(|g| mystic_gpu::find_card(g.vendor, g.device, g.subsystem_vendor, g.subsystem_device).is_some())
-        .collect();
-    if listed.is_empty() {
+    let cards: Vec<LightCard> = light_cards().into_iter().filter(|c| !c.unlisted).collect();
+    if cards.is_empty() {
         return println!("no listed MSI card");
     }
-    let mut buses: Vec<_> = listed.iter().map(|g| g.bus()).collect();
+    let mut buses: Vec<_> = cards.iter().map(|c| (c.open_bus)()).collect();
     for tick in 0..seconds * 2 {
         let mut line = format!("{:5.1}s", tick as f32 / 2.0);
         for bus in buses.iter_mut() {
-            let mut one = |r: u8| mystic_gpu::read_register(bus, r).map_or("--".to_string(), |v| format!("{v:02X}"));
+            let mut one = |r: u8| mystic_gpu::read_register(bus.as_mut(), r).map_or("--".to_string(), |v| format!("{v:02X}"));
             line += &format!(" | mode {} bright {} speed {} rgb1 {}{}{}", one(0x22), one(0x36), one(0x38), one(0x30), one(0x31), one(0x32));
         }
         println!("{line}");
@@ -527,29 +598,19 @@ fn gpu_light_watch(seconds: u64) {
     }
 }
 
-/// MSI graphics card lighting controller. Lists the NVIDIA cards, says which are
-/// on the list of known MSI cards and reads the lighting registers of those.
-/// With `write`, also shows red, green and blue on the card, reads each colour
-/// back, and then checks that the card's own lighting came back exactly.
-fn gpu_light(write: bool) {
-    let gpus = match nvapi::gpus() {
-        Ok(g) => g,
-        Err(e) => return println!("NvAPI: {e}"),
-    };
-    println!("NVIDIA cards through NvAPI: {}", gpus.len());
+/// MSI graphics card lighting controller. Lists the NVIDIA and Radeon cards,
+/// says which are on the list of known MSI cards and reads the lighting
+/// registers of those (and, read-only, of MSI Radeon cards that are not on the
+/// list). With `write`, also shows red, green and blue on the card, reads each
+/// colour back, and then checks that the card's own lighting came back exactly;
+/// a card that is not on the list is only written to when `unlisted` is given
+/// as well.
+fn gpu_light(write: bool, unlisted_too: bool) {
     const REGS: [u8; 15] = [0x22, 0x36, 0x38, 0x30, 0x31, 0x32, 0x27, 0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x26, 0x3F, 0x46];
-    for (i, g) in gpus.iter().enumerate() {
-        println!(
-            "  gpu {i}: {:04X}:{:04X} subsystem {:04X}:{:04X}",
-            g.vendor, g.device, g.subsystem_vendor, g.subsystem_device
-        );
-        let Some(card) = mystic_gpu::find_card(g.vendor, g.device, g.subsystem_vendor, g.subsystem_device) else {
-            println!("    not on the list of MSI cards: never touched");
-            continue;
-        };
-        println!("    listed as {} ({:?})", card.name, card.protocol);
-        let mut bus = g.bus();
-        let read_all = |bus: &mut nvapi::NvI2c| -> Vec<Option<u8>> { REGS.iter().map(|&r| mystic_gpu::read_register(bus, r)).collect() };
+    for lc in light_cards() {
+        println!("  {}: {} ({:?}{})", lc.label, lc.card.name, lc.card.protocol, if lc.unlisted { ", not on the list" } else { "" });
+        let mut bus = (lc.open_bus)();
+        let read_all = |bus: &mut dyn mystic_gpu::I2cBus| -> Vec<Option<u8>> { REGS.iter().map(|&r| mystic_gpu::read_register(bus, r)).collect() };
         let show = |label: &str, values: &[Option<u8>]| {
             let text: Vec<String> = REGS
                 .iter()
@@ -560,17 +621,21 @@ fn gpu_light(write: bool) {
         };
         // Raw reads first, before anything is judged: shows how steady the bus is.
         for pass in 1..=3 {
-            show(&format!("raw read {pass}"), &read_all(&mut bus));
+            show(&format!("raw read {pass}"), &read_all(bus.as_mut()));
             std::thread::sleep(Duration::from_millis(300));
         }
-        let mut light = match mystic_gpu::MysticGpu::open(Box::new(g.bus()), card) {
+        if lc.unlisted && !(write && unlisted_too) {
+            println!("    read-only: this card is not on the list, so nothing is written to it (`gpulight write unlisted` lets CFUC try)");
+            continue;
+        }
+        let mut light = match mystic_gpu::MysticGpu::open((lc.open_bus)(), lc.card) {
             Ok(l) => l,
             Err(e) => {
                 println!("    not usable: {e}");
                 continue;
             }
         };
-        let before = read_all(&mut bus);
+        let before = read_all(bus.as_mut());
         show("registers", &before);
         if !write {
             println!("    read-only: nothing was written (run `gpulight write` to try colours)");
@@ -580,10 +645,10 @@ fn gpu_light(write: bool) {
         for (name, c) in [("red", [255u8, 0, 0]), ("green", [0, 255, 0]), ("blue", [0, 0, 255])] {
             let sent = light.set_color(c);
             std::thread::sleep(Duration::from_millis(1500));
-            let back: Vec<Option<u8>> = [0x30u8, 0x31, 0x32].iter().map(|&r| mystic_gpu::read_register(&mut bus, r)).collect();
+            let back: Vec<Option<u8>> = [0x30u8, 0x31, 0x32].iter().map(|&r| mystic_gpu::read_register(bus.as_mut(), r)).collect();
             let matches = back == c.iter().map(|&v| Some(v)).collect::<Vec<_>>();
-            let effect = mystic_gpu::read_register(&mut bus, 0x22);
-            let brightness = mystic_gpu::read_register(&mut bus, 0x36);
+            let effect = mystic_gpu::read_register(bus.as_mut(), 0x22);
+            let brightness = mystic_gpu::read_register(bus.as_mut(), 0x36);
             all_ok &= sent && matches && effect == Some(0x13);
             println!(
                 "    {name}: write {} | read back {:?} | {} | effect {:?} (static is 0x13), brightness {:?}",
@@ -596,7 +661,7 @@ fn gpu_light(write: bool) {
         }
         drop(light); // gives the card its own lighting back
         std::thread::sleep(Duration::from_millis(300));
-        let after = read_all(&mut bus);
+        let after = read_all(bus.as_mut());
         show("after restore", &after);
         // 0x26 is a scratch register that is written with 0 before each colour.
         let same = REGS.iter().zip(before.iter().zip(&after)).all(|(r, (b, a))| *r == 0x26 || b == a);

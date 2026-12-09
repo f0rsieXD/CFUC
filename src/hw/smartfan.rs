@@ -304,7 +304,22 @@ pub fn critical_temp(source: u8, cpu_limit: f32) -> u8 {
 /// processor or a board sensor). A fan that follows only a graphics card
 /// cannot be kept. No sources at all means the processor, as everywhere else.
 pub fn can_follow(sources: &[String]) -> bool {
-    sources.is_empty() || sources.iter().any(|s| s == "cpu" || s.strip_prefix("mb:").and_then(board_source).is_some())
+    sources.is_empty()
+        || sources.iter().any(|s| {
+            s == "cpu"
+                || s.strip_prefix("mb:").and_then(board_source).is_some()
+                // An ITE chip's own inputs ("mb:ite3").
+                || s.strip_prefix("mb:ite").is_some_and(|n| n.parse::<u8>().is_ok())
+        })
+}
+
+/// What a chip that plans for itself needs to know about the machine at the
+/// moment CFUC closes.
+pub struct KeepContext {
+    /// The processor's thermal limit, degrees.
+    pub cpu_limit: f32,
+    /// The processor temperature as CFUC reads it.
+    pub cpu_temp: Option<f32>,
 }
 
 /// What the plan needs to know about the machine at the moment CFUC closes.

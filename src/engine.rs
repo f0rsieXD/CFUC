@@ -76,6 +76,8 @@ pub struct SystemSummary {
     pub chips: Vec<superio::ChipInfo>,
     /// The fan chip can run a curve of its own that survives CFUC closing.
     pub native_curves: bool,
+    /// Which kind of chip that is (the settings page explains each differently).
+    pub curve_kind: superio::KeepKind,
     /// Every graphics card found, whoever made it (discrete cards first).
     pub gpus: Vec<GpuDesc>,
     pub hid: Vec<hid::HidInfo>,
@@ -309,6 +311,13 @@ fn journal_path() -> std::path::PathBuf {
 struct KeptCurves {
     chip: String,
     changes: Vec<smartfan::RegChange>,
+}
+
+/// One fan's setup in the terms the fan chip's own curve is planned from.
+fn keep_input(fc: &FanConfig) -> smartfan::FanInput<'_> {
+    let may_stop = fc.allow_stop && !fc.category.never_stop();
+    let floor = if may_stop { 0.0 } else { fc.category.safety_floor().max(1.0) };
+    smartfan::FanInput { mode: fc.mode, fixed: fc.fixed, curve: &fc.curve.points, sources: &fc.curve.sources, floor }
 }
 
 fn kept_path() -> std::path::PathBuf {
@@ -701,6 +710,7 @@ impl Engine {
             }
             self.sio = det.driver;
             summary.native_curves = self.sio.as_ref().is_some_and(|s| s.supports_native_curves());
+            summary.curve_kind = self.sio.as_ref().map_or(superio::KeepKind::None, |s| s.keep_kind());
             self.experimental = false; // a new chip object starts with the switch off
             self.apply_experimental();
             if self.sio.is_none() {
@@ -804,6 +814,39 @@ impl Engine {
         let cpu_limit = self.system.cpu_limit;
         let cpu_temp = self.cpu.as_ref().and_then(|c| c.temperature());
         let Some(sio) = self.sio.as_mut().filter(|s| on && s.supports_native_curves()) else { return 0 };
+        if sio.keep_kind() == superio::KeepKind::Ite {
+            // These chips plan for themselves (and test what they were given).
+            let ctx = smartfan::KeepContext { cpu_limit, cpu_temp };
+            let mut kept = KeptCurves { chip: sio.chip().to_string(), changes: Vec::new() };
+            let mut items: Vec<(usize, smartfan::FanInput)> = Vec::new();
+            for f in &self.fans {
+                let Origin::Motherboard(i) = f.origin else { continue };
+                let Some(fc) = fans.get(&f.id) else { continue };
+                if sio.is_controlled(i) {
+                    items.push((i, keep_input(fc)));
+                }
+            }
+            // Every header is on record as soon as it is written, then the record is
+            // replaced by what was kept in the end.
+            let mut provisional = kept.clone();
+            let results = sio.keep_fans(&items, &ctx, &mut |changes| {
+                provisional.changes.extend_from_slice(changes);
+                let _ = write_kept(&provisional);
+            });
+            let mut n = 0;
+            for (_, result) in results {
+                if let Ok(changes) = result {
+                    kept.changes.extend(changes);
+                    n += 1;
+                }
+            }
+            if !kept.changes.is_empty() {
+                let _ = write_kept(&kept);
+            } else {
+                let _ = std::fs::remove_file(kept_path());
+            }
+            return n;
+        }
         // What the firmware has set for each header: the temperature input it
         // follows is reused so CFUC does not have to guess which one is the CPU.
         let natives: Vec<Option<smartfan::Native>> = (0..sio.fan_count()).map(|i| sio.read_native(i)).collect();
@@ -820,15 +863,7 @@ impl Engine {
             if !sio.is_controlled(i) || native.source_id() > smartfan::SOURCE_MASK {
                 continue;
             }
-            let may_stop = fc.allow_stop && !fc.category.never_stop();
-            let floor = if may_stop { 0.0 } else { fc.category.safety_floor().max(1.0) };
-            let input = smartfan::FanInput {
-                mode: fc.mode,
-                fixed: fc.fixed,
-                curve: &fc.curve.points,
-                sources: &fc.curve.sources,
-                floor,
-            };
+            let input = keep_input(fc);
             let machine = smartfan::Machine {
                 own_source: native.source_id(),
                 all_sources: &all_sources,

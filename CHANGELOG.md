@@ -2,6 +2,29 @@
 
 All notable changes to CFUC are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.1.4] - 2026-12-10
+
+MSI graphics-card lighting now also covers Radeon cards, and *Keep my fan curves running after CFUC closes* now also works, in theory, on ITE fan chips. **Neither has run on real hardware**: this PC has no Radeon card and no ITE fan chip, so both were tested against simulated hardware only.
+
+### Added
+- **MSI Radeon graphics-card lighting** (the same switch as the GeForce one, *Settings -> Experimental hardware support -> Control MSI graphics card lighting*, now named "(GeForce and Radeon)"; off by default). AMD's driver library (ADL, `atiadlxx.dll`, installed with the Radeon driver and not bundled) offers an I2C call; CFUC uses it to reach the same MSI lighting chip (address 0x68) the GeForce cards have, with the same protocol and the same safety rules: the card's PCI and MSI subsystem ids are checked, the chip's state is read twice and must agree and look valid, nothing is saved to the card's memory, and the card's own effect, colours, speed and brightness are written back when you switch it off, when an anti-cheat pauses CFUC and when you quit.
+  - The 14 Radeon models on OpenRGB's list of working cards (RX 5600 XT, RX 6600 XT to RX 6950 XT, RX 7900 XT / XTX) are recognised by their ids.
+  - **A second switch, "Also try MSI Radeon cards that are not on the list"** (needs the first, off by default), is for an MSI Radeon RX card whose model is not on the list, such as an **RX 5700 XT**. CFUC then goes by what the card says it is (AMD graphics chip, MSI as card maker, a name with "Radeon RX": integrated graphics never qualify), reads address 0x68, and only continues if the answers look exactly like MSI's lighting chip; anything else is left alone. That is still a guess about a card nobody has tried: a card that answers there without being an MSI lighting chip is the risk.
+  - **Never run on a Radeon.** ADL's I2C call and the card's layout come from OpenRGB's published code; the ADL calls and the unlisted-card rules were tested against a simulated driver, and on this PC (an NVIDIA card) ADL is absent and the GeForce path was re-checked unchanged. As for GeForce, nobody has looked at the LEDs by eye. Other lighting software (MSI Center, Afterburner, Armoury Crate) shares the bus: close it first.
+- **Keep my fan curves running after CFUC closes, for ITE fan chips** (IT8613E, IT8620E, IT8625E, IT8628E, IT8655E, IT8665E, IT8686E, IT8688E, IT8689E, IT8696E; off by default, same switch as before). The chip's own curve ("Smart Guardian") has one temperature input, a start temperature, a start speed, a slope and a full-speed temperature. When CFUC quits or steps aside for an anti-cheat it fits one straight ramp to each curve or fixed speed it runs and hands the fan over. IT8631E and IT8638E are not included (their curve registers are not known). **Nobody has tried this on a real ITE chip.**
+  - Because the chip's real output cannot be read back and its slope unit is uncertain, the ramp is built to be **at least as fast as the curve** (the slope is steeper than the documentation says it needs to be, so the fan may be louder than your curve; it is not meant to be quieter) and the fan is meant never to stop. The chip follows the temperature input the BIOS chose for that header, a board sensor rather than the processor, so a curve that follows the processor is moved down by the difference CFUC sees plus 5 degrees; the full-speed temperature is 10 degrees under the processor's limit.
+  - Closing takes a few seconds longer: CFUC watches each fan's tachometer after switching it over, and a fan that slows down or stops is handed straight back (to CFUC's manual speed first, then to the BIOS values). Every changed register is recorded in `kept-curves.json` before that wait, so a kill in the middle is still undone at the next start; at start CFUC puts the BIOS values back, and a register that no longer holds what CFUC wrote is left alone.
+  - Fans on an ITE chip other than the IT8655E count only when *Allow fan control on untested ITE chips* is on, because only a fan CFUC controls can be kept. Fans left on *Automatic* are not touched, and a header the BIOS runs in on/off mode is skipped.
+  - Built from the Linux `it87` driver's register layout and its documentation. Where those leave something open (the slope unit, whether the chip keeps the start speed below the start temperature) CFUC tries the safe reading first and checks the fan's tachometer afterwards, but a check by tachometer is coarse: **watch your temperatures the first time**, and run `cfuc-diag smartfan` and report what it prints.
+- `cfuc-diag smartfan [seconds]` now also prints each header's own curve registers on ITE chips (read-only). `cfuc-diag gpulight [write] [unlisted]` lists NVIDIA cards and Radeon cards, with `unlisted` it also shows what the "not on the list" option would do.
+
+### Changed
+- The *Fan curves after CFUC closes* card in Settings says which chip family you have and how the kept curve differs (the ITE text says plainly that it is untested).
+
+### Known limitations
+- Radeon lighting and ITE curve keeping have not run on real hardware (see above); GeForce lighting was checked at the register level on one card.
+- A kept ITE curve is a straight ramp, a simplified and deliberately steeper version of your curve.
+- RTX 40 / 50 cards use another controller and are still refused.
 ## [0.1.3] - 2026-12-09
 
 Your fan curves can outlive CFUC, the Cooling tab gets custom profiles, and the experimental Mystic Light option now also covers MSI graphics cards (NVIDIA). The first two were checked on real hardware (below); the lighting was checked at the register level only.

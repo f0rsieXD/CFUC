@@ -381,6 +381,11 @@ pub struct General {
     /// Experimental: drive the lighting of a supported MSI graphics card (one
     /// colour). Off unless the user switches it on.
     pub experimental_mystic_gpu: bool,
+    /// Experimental, on top of `experimental_mystic_gpu`: also try Radeon cards
+    /// made by MSI that are not on the built-in list, after the lighting
+    /// controller has answered like the known one. Off unless the user
+    /// switches it on.
+    pub experimental_mystic_gpu_unlisted: bool,
     /// Before CFUC closes (or steps aside for an anti-cheat), set up the fan
     /// chip's own curve for the motherboard fans CFUC drives, so they keep
     /// following temperature while CFUC is not running. Off by default.
@@ -398,6 +403,7 @@ impl Default for General {
             experimental_ite_control: false,
             experimental_mystic_light: false,
             experimental_mystic_gpu: false,
+            experimental_mystic_gpu_unlisted: false,
             keep_curves_on_exit: false,
         }
     }

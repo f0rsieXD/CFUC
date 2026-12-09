@@ -80,6 +80,38 @@ pub fn find_card(vendor: u16, device: u16, subsystem_vendor: u16, subsystem: u16
     CARDS.iter().find(|c| c.vendor == vendor && c.device == device && c.subsystem == subsystem)
 }
 
+/// A Radeon card made by MSI that is not on the list. Only discrete cards
+/// ("Radeon RX ...") qualify: the integrated graphics of an MSI board carry the
+/// same subsystem vendor and must never be probed. The caller has to treat the
+/// card as unknown: the controller is read first and refused unless it answers
+/// like the known one.
+pub fn unlisted_msi_radeon(
+    vendor: u16,
+    device: u16,
+    subsystem_vendor: u16,
+    subsystem: u16,
+    adapter_name: &str,
+) -> Option<&'static Card> {
+    use std::sync::Mutex;
+    static SEEN: Mutex<Vec<&'static Card>> = Mutex::new(Vec::new());
+    if vendor != 0x1002
+        || subsystem_vendor != MSI_SUBSYSTEM_VENDOR
+        || find_card(vendor, device, subsystem_vendor, subsystem).is_some()
+        || !adapter_name.to_ascii_uppercase().contains("RADEON RX")
+    {
+        return None;
+    }
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(card) = seen.iter().find(|c| c.device == device && c.subsystem == subsystem) {
+        return Some(*card);
+    }
+    // One small allocation per distinct card for the life of the process.
+    let name: &'static str = Box::leak(format!("{} (MSI, not on the list)", adapter_name.trim()).into_boxed_str());
+    let card: &'static Card = Box::leak(Box::new(Card { vendor, device, subsystem, name, protocol: Protocol::V1 }));
+    seen.push(card);
+    Some(card)
+}
+
 /// What the controller was doing before CFUC touched it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Saved {
@@ -359,6 +391,44 @@ mod tests {
         // A card of the newer family is listed, but marked as such.
         let new = CARDS.iter().find(|c| c.protocol == Protocol::V2).unwrap();
         assert!(new.name.contains("RTX 4") || new.name.contains("RTX 5"));
+    }
+
+    #[test]
+    fn an_msi_radeon_that_is_not_listed_is_recognised_but_never_an_integrated_one() {
+        // A Navi 10 card of MSI that is not one of the listed subsystems.
+        let c = unlisted_msi_radeon(0x1002, 0x731F, 0x1462, 0x1234, "AMD Radeon RX 5700 XT").expect("an MSI Radeon RX is a candidate");
+        assert_eq!((c.vendor, c.device, c.subsystem, c.protocol), (0x1002, 0x731F, 0x1234, Protocol::V1));
+        assert!(c.name.contains("RX 5700 XT") && c.name.contains("not on the list"), "{}", c.name);
+        // The same card asked for twice is the same card (nothing is allocated again).
+        let again = unlisted_msi_radeon(0x1002, 0x731F, 0x1462, 0x1234, "AMD Radeon RX 5700 XT").unwrap();
+        assert!(std::ptr::eq(c, again));
+        // Listed cards are the list's business, not this function's.
+        assert!(unlisted_msi_radeon(0x1002, 0x731F, 0x1462, 0xC810, "AMD Radeon RX 5600 XT").is_none());
+        // Other makers, other vendors and integrated graphics are never probed.
+        assert!(unlisted_msi_radeon(0x1002, 0x731F, 0x1043, 0x1234, "AMD Radeon RX 5700 XT").is_none());
+        assert!(unlisted_msi_radeon(0x10DE, 0x2206, 0x1462, 0x1234, "NVIDIA GeForce RTX 3080").is_none());
+        assert!(unlisted_msi_radeon(0x1002, 0x164E, 0x1462, 0x7D25, "AMD Radeon(TM) Graphics").is_none());
+        assert!(unlisted_msi_radeon(0x1002, 0x164E, 0x1462, 0x7D25, "AMD Radeon Graphics").is_none());
+    }
+
+    #[test]
+    fn a_card_that_is_not_the_known_controller_is_left_alone_even_when_asked_for() {
+        // A card whose address 0x68 holds something else (an effect number the
+        // controller does not use, a brightness in odd steps): never written to.
+        let c = unlisted_msi_radeon(0x1002, 0x73BF, 0x1462, 0x4321, "AMD Radeon RX 6800 XT").unwrap();
+        for (reg, bad) in [(REG_MODE, 0x7F), (REG_BRIGHTNESS, 55)] {
+            let (sim, bus) = controller();
+            sim.lock().unwrap().regs.insert(reg, bad);
+            let err = MysticGpu::open(Box::new(bus), c).err().unwrap();
+            assert!(err.contains("not like an MSI lighting controller"), "{err}");
+            assert!(sim.lock().unwrap().writes.is_empty());
+        }
+        // One that does answer like it is opened, and handed back afterwards.
+        let (sim, bus) = controller();
+        let mut gpu = MysticGpu::open(Box::new(bus), c).expect("a card that answers like the controller opens");
+        assert!(gpu.set_color([9, 8, 7]));
+        drop(gpu);
+        assert_eq!(sim.lock().unwrap().regs[&REG_MODE], 0x08);
     }
 
     #[test]

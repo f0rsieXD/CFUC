@@ -6,7 +6,7 @@
 
 use crate::config::ZoneConfig;
 use crate::engine::{RgbDevice, RgbZone, Shared};
-use crate::hw::{aura, hid, mystic, mystic_gpu, nvapi, smbus, sysinfo};
+use crate::hw::{adl_i2c, aura, hid, mystic, mystic_gpu, nvapi, smbus, sysinfo};
 use crate::rgb;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -481,6 +481,9 @@ struct OneColorSpec<D> {
     zone: &'static str,
     /// The experimental switch in the settings.
     wanted: fn(&crate::config::Config) -> bool,
+    /// A setting that changes which devices `open` may pick: when it changes,
+    /// the device is looked for again at once instead of after the retry wait.
+    search_key: fn(&crate::config::Config) -> bool,
     open: fn(&Shared) -> Option<D>,
     /// Reports that the device stopped answering.
     problem: fn(&Shared, String),
@@ -503,12 +506,24 @@ fn one_color_thread<D: OneColor>(shared: Arc<Shared>, spec: OneColorSpec<D>) {
     let mut retry_at = Instant::now();
     let mut sent: Option<(Rgb, Instant)> = None;
     let mut frame: Vec<Rgb> = Vec::new();
+    let mut search_key = (spec.search_key)(&shared.config.read().unwrap_or_else(|e| e.into_inner()));
 
     loop {
         if shared.quit.load(Ordering::SeqCst) {
             break;
         }
-        let wanted = (spec.wanted)(&shared.config.read().unwrap_or_else(|e| e.into_inner()));
+        let (wanted, key) = {
+            let cfg = shared.config.read().unwrap_or_else(|e| e.into_inner());
+            ((spec.wanted)(&cfg), (spec.search_key)(&cfg))
+        };
+        if key != search_key {
+            search_key = key;
+            // A different set of devices may qualify now: look again, and give
+            // back the one in use so the new search starts from a clean state.
+            device = None;
+            sent = None;
+            retry_at = Instant::now();
+        }
         if !wanted {
             if device.is_some() || shown {
                 device = None; // gives the device its own settings back
@@ -601,6 +616,7 @@ fn mystic_thread(shared: Arc<Shared>) {
             id: MYSTIC_ID,
             zone: MYSTIC_ZONE,
             wanted: |c| c.general.experimental_mystic_light,
+            search_key: |_| false,
             open: open_mystic,
             problem: |s, e| {
                 mystic_problem(s, e);
@@ -633,41 +649,82 @@ fn mystic_gpu_problem(shared: &Shared, name: &str, error: String) -> Option<myst
     None
 }
 
-/// Finds the first NVIDIA card on the built-in list of MSI cards and opens its
-/// lighting controller.
+/// A card CFUC may try to drive, and the way to reach its lighting chip.
+struct GpuCandidate {
+    card: &'static mystic_gpu::Card,
+    bus: Box<dyn mystic_gpu::I2cBus + Send>,
+}
+
+/// The cards on the built-in list (NVIDIA through NvAPI, Radeon through ADL), in
+/// that order, then, only if the user asked for it, MSI Radeon cards that are
+/// not on the list. Reads nothing from any card's bus.
+fn mystic_gpu_candidates(try_unlisted: bool) -> Vec<GpuCandidate> {
+    let mut out = Vec::new();
+    if let Ok(gpus) = nvapi::gpus() {
+        for g in gpus {
+            if let Some(card) = mystic_gpu::find_card(g.vendor, g.device, g.subsystem_vendor, g.subsystem_device) {
+                out.push(GpuCandidate { card, bus: Box::new(g.bus()) });
+            }
+        }
+    }
+    if let Ok(gpus) = adl_i2c::gpus() {
+        for g in &gpus {
+            if let Some(card) = mystic_gpu::find_card(g.vendor, g.device, g.subsystem_vendor, g.subsystem_device) {
+                out.push(GpuCandidate { card, bus: Box::new(g.bus()) });
+            }
+        }
+        if try_unlisted {
+            for g in &gpus {
+                if let Some(card) =
+                    mystic_gpu::unlisted_msi_radeon(g.vendor, g.device, g.subsystem_vendor, g.subsystem_device, &g.name)
+                {
+                    out.push(GpuCandidate { card, bus: Box::new(g.bus()) });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Opens the lighting controller of the first candidate card that answers like
+/// the known controller.
 fn open_mystic_gpu(shared: &Shared) -> Option<mystic_gpu::MysticGpu> {
-    let found = nvapi::gpus().ok().and_then(|gpus| {
-        gpus.into_iter().find_map(|g| {
-            mystic_gpu::find_card(g.vendor, g.device, g.subsystem_vendor, g.subsystem_device).map(|card| (g, card))
-        })
-    });
-    let Some((gpu, card)) = found else {
+    let try_unlisted = shared.config.read().unwrap_or_else(|e| e.into_inner()).general.experimental_mystic_gpu_unlisted;
+    let candidates = mystic_gpu_candidates(try_unlisted);
+    if candidates.is_empty() {
         unpublish(shared, MYSTIC_GPU_ID);
         return None;
-    };
-    match mystic_gpu::MysticGpu::open(Box::new(gpu.bus()), card) {
-        Ok(light) => {
-            let zones = vec![RgbZone {
-                id: MYSTIC_GPU_ZONE.into(),
-                name: "All lights on the card, one colour".into(),
-                fixed_leds: Some(1),
-                max_leds: 1,
-            }];
-            ensure_zone_configs(shared, &zones);
-            publish(
-                shared,
-                RgbDevice {
-                    id: MYSTIC_GPU_ID.into(),
-                    name: card.name.into(),
-                    detail: "graphics card I2C · experimental".into(),
-                    zones,
-                    error: None,
-                },
-            );
-            Some(light)
-        }
-        Err(e) => mystic_gpu_problem(shared, card.name, e),
     }
+    let mut first_problem: Option<(&'static str, String)> = None;
+    for GpuCandidate { card, bus } in candidates {
+        match mystic_gpu::MysticGpu::open(bus, card) {
+            Ok(light) => {
+                let zones = vec![RgbZone {
+                    id: MYSTIC_GPU_ZONE.into(),
+                    name: "All lights on the card, one colour".into(),
+                    fixed_leds: Some(1),
+                    max_leds: 1,
+                }];
+                ensure_zone_configs(shared, &zones);
+                publish(
+                    shared,
+                    RgbDevice {
+                        id: MYSTIC_GPU_ID.into(),
+                        name: card.name.into(),
+                        detail: "graphics card I2C · experimental".into(),
+                        zones,
+                        error: None,
+                    },
+                );
+                return Some(light);
+            }
+            Err(e) => {
+                first_problem.get_or_insert((card.name, e));
+            }
+        }
+    }
+    let (name, error) = first_problem.expect("there was at least one candidate");
+    mystic_gpu_problem(shared, name, error)
 }
 
 fn mystic_gpu_thread(shared: Arc<Shared>) {
@@ -677,6 +734,7 @@ fn mystic_gpu_thread(shared: Arc<Shared>) {
             id: MYSTIC_GPU_ID,
             zone: MYSTIC_GPU_ZONE,
             wanted: |c| c.general.experimental_mystic_gpu,
+            search_key: |c| c.general.experimental_mystic_gpu_unlisted,
             open: open_mystic_gpu,
             problem: |s, e| {
                 mystic_gpu_problem(s, MYSTIC_GPU_NAME, e);
