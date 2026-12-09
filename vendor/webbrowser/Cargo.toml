@@ -1,0 +1,11 @@
+[package]
+name = "webbrowser"
+version = "1.2.4"
+edition = "2021"
+description = "Local stand-in for the webbrowser crate (see src/lib.rs)"
+publish = false
+license = "GPL-3.0-or-later"
+authors = ["f0rsieXD"]
+
+[lib]
+path = "src/lib.rs"

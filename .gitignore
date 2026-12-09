@@ -1,0 +1,7 @@
+# Build output
+/target
+# Installers and zips are published as GitHub Releases, not committed
+/dist
+# Local files
+*.log
+*.bak

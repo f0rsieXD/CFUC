@@ -1,0 +1,56 @@
+name: Bug report
+description: Something does not work as expected
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! CFUC controls real hardware, so details matter.
+        For **security problems** please do not use this form: see the [security policy](https://github.com/f0rsieXD/CFUC/security/policy).
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The smallest set of steps that makes it happen.
+      placeholder: |
+        1. Open Cooling
+        2. ...
+  - type: input
+    id: version
+    attributes:
+      label: CFUC version
+      description: Shown in the About page and at the bottom of the sidebar.
+      placeholder: "0.1.0"
+    validations:
+      required: true
+  - type: textarea
+    id: system
+    attributes:
+      label: System information
+      description: Open **About**, press **Copy system info** and paste the text here. It contains hardware names only.
+      render: text
+    validations:
+      required: true
+  - type: dropdown
+    id: fans
+    attributes:
+      label: Did a fan end up at a wrong speed or stay controlled after you closed CFUC?
+      options:
+        - "No"
+        - "Yes, it stayed at a fixed speed"
+        - "Yes, something else"
+        - "Not sure"
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: Anything else
+      description: Other fan or lighting software you run, screenshots, what you already tried.

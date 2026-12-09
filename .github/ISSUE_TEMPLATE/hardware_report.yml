@@ -1,0 +1,53 @@
+name: Hardware report
+description: Tell us what works (or does not) on your PC
+title: "Hardware: <motherboard> / <graphics card>"
+labels: ["hardware"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        CFUC has been verified on very little hardware so far, so **reports that it works are just as valuable as bug reports.**
+        Please try the Devices page first: it shows what CFUC found and why something is not controllable.
+  - type: dropdown
+    id: result
+    attributes:
+      label: Overall result
+      options:
+        - Everything I tried works
+        - Some things work
+        - Nothing works
+    validations:
+      required: true
+  - type: checkboxes
+    id: works
+    attributes:
+      label: What did you confirm works on your PC?
+      description: Tick only what you actually checked.
+      options:
+        - label: CPU temperature is shown
+        - label: Motherboard fan speeds (RPM) are shown
+        - label: I can change a motherboard fan's speed and it responds
+        - label: Fan detection ("Detect fans") finished
+        - label: Graphics card temperature and fans work
+        - label: Fans go back to automatic when I quit CFUC
+        - label: Lighting effects show up on my motherboard LEDs or strips
+  - type: textarea
+    id: notes
+    attributes:
+      label: Details
+      description: What is missing, wrong or surprising? (For example "header 3 shows 0 RPM but has a fan".)
+  - type: input
+    id: version
+    attributes:
+      label: CFUC version
+      placeholder: "0.1.0"
+    validations:
+      required: true
+  - type: textarea
+    id: system
+    attributes:
+      label: System information
+      description: Open **About**, press **Copy system info** and paste the text here. It contains hardware names only.
+      render: text
+    validations:
+      required: true

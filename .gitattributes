@@ -1,0 +1,11 @@
+# Let git normalise line endings for text, never touch binaries.
+* text=auto
+*.png binary
+*.ico binary
+*.bin binary
+*.rgba binary
+*.zip binary
+*.exe binary
+# The license text must stay byte-for-byte as published.
+LICENSE text eol=lf
+assets/pawnio/COPYING text eol=lf

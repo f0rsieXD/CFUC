@@ -1,0 +1,48 @@
+Computer Fan Universal Controller (CFUC)
+
+Please read this before you install.
+
+1. USE AT YOUR OWN RISK
+   CFUC controls your PC's fans and lighting by talking directly to
+   hardware. If it is set up badly, or your hardware is not supported, it
+   can cause overheating or instability. It comes with NO WARRANTY.
+   Keep your motherboard's own temperature protections enabled. CFUC has
+   safety rules (minimum speeds, full speed near thermal limits, fans handed
+   back to the BIOS on exit), but they cannot cover every system.
+
+2. THE PAWNIO DRIVER IS NEEDED FOR MOTHERBOARD FANS
+   Reading the CPU temperature and controlling motherboard fans needs the
+   free PawnIO driver. It is separate software and is NOT included. If it is
+   missing, the last page of this installer offers to install it for you
+   with winget (from its publisher, https://pawnio.eu).
+
+3. THE INSTALLER IS NOT CODE-SIGNED
+   Windows SmartScreen or your antivirus may warn about an "unknown
+   publisher", because CFUC talks to a kernel driver and can stop other
+   programs' services. Only download CFUC from the project's GitHub
+   Releases page, and compare the SHA-256 checksum listed there.
+
+4. GAMES WITH ANTI-CHEAT: CLOSE CFUC FIRST
+   For your safety, do not use CFUC and do not leave it running while you
+   play games with anti-cheat, above all kernel anti-cheats (Riot Vanguard,
+   FACEIT, Easy Anti-Cheat, BattlEye and similar) and any anti-cheat that
+   constantly checks your running apps and processes. Quit CFUC from the
+   tray icon before you start the game (closing the window only hides it).
+   If you play such games, also leave "Start with Windows" off.
+
+   Nobody can promise that an anti-cheat will accept a program that talks
+   to hardware drivers. CFUC does not try to hide from anti-cheats. As a
+   safety net it notices them, hands your fans back to the BIOS and stops
+   using the PawnIO driver while they run, then takes control again about
+   10 seconds after the game closes (Settings > Anti-cheat compatibility),
+   but that net can fail. FACEIT blocks PawnIO versions older than 2.1.0,
+   so keep PawnIO updated. CFUC has not been tested against any real
+   anti-cheat. More in the README ("Anti-cheat compatibility").
+
+5. PRIVACY
+   CFUC collects no data and makes no network connections. The anti-cheat
+   check only looks at program and service names on your own PC.
+
+CFUC is free software under the GNU General Public License, version 3 or
+later. Source code and documentation:
+https://github.com/f0rsieXD/CFUC

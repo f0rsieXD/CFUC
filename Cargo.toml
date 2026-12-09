@@ -1,0 +1,84 @@
+[package]
+name = "cfuc"
+version = "0.1.0"
+edition = "2021"
+description = "Computer Fan Universal Controller (CFUC): fan control and RGB lighting for Windows"
+build = "build.rs"
+authors = ["f0rsieXD"]
+license = "GPL-3.0-or-later"
+repository = "https://github.com/f0rsieXD/CFUC"
+readme = "README.md"
+keywords = ["fan-control", "rgb", "windows", "hardware-monitor"]
+categories = ["hardware-support"]
+publish = false
+
+[lib]
+name = "cfuc"
+path = "src/lib.rs"
+
+# `test = false`: the programs contain no tests (the library does), and their
+# executables demand administrator rights, which would make a plain
+# `cargo test` fail in an ordinary shell.
+[[bin]]
+name = "cfuc"
+path = "src/main.rs"
+test = false
+
+[[bin]]
+name = "cfuc-diag"
+path = "src/bin/diag.rs"
+test = false
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
+raw-window-handle = "0.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tray-icon = "0.21"
+
+# Pinned on purpose. Newer releases of these generate their own Windows
+# import libraries at build time ("raw-dylib"). The self-contained GNU
+# toolchain this project builds with cannot do that correctly (its dlltool
+# needs an assembler it does not ship, and substitutes produce executables
+# that crash before main). These versions use prebuilt import libraries.
+# See "Building" in README.md before changing them.
+parking_lot = "=0.12.4"
+parking_lot_core = "=0.9.11"
+libloading = "=0.8.8"
+arboard = { version = "=3.6.0", default-features = false }
+
+[dependencies.windows-sys]
+version = "0.59"
+features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Threading",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemInformation",
+    "Win32_System_Services",
+    "Win32_System_Registry",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_Devices_HumanInterfaceDevice",
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[build-dependencies]
+embed-manifest = "1.4"
+
+# egui opens hyperlinks through the `webbrowser` crate, which has the same
+# import-library problem and would also launch the browser elevated. The
+# local stand-in hands links to the Explorer shell instead.
+[patch.crates-io]
+webbrowser = { path = "vendor/webbrowser" }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+
+[profile.dev]
+opt-level = 1

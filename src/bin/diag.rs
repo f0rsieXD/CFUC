@@ -1,0 +1,470 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 f0rsieXD
+
+//! Command line diagnostics.
+//!
+//!   cfuc-diag scan                     full hardware report (read-only)
+//!   cfuc-diag watch [seconds]          raw readings once a second (read-only)
+//!   cfuc-diag engine [seconds]         run the engine without controlling anything
+//!   cfuc-diag fan <id> <duty> [secs]   hold one fan at a fixed duty, then hand it back
+//!   cfuc-diag calibrate                run the fan detection sweep and print the result
+//!   cfuc-diag recommend [profile]      detection sweep, then run the optimized curves for 20 s
+//!   cfuc-diag light <effect> [secs]    run a lighting effect
+//!   cfuc-diag conflicts                list other fan/RGB software
+//!   cfuc-diag takeover <name>...       stop the named conflicting services/programs
+//!   cfuc-diag release <name>...        start the named services again
+//!
+//! None of these touch the saved settings.
+
+use cfuc::config::{Config, Effect, FanMode, Profile};
+use cfuc::engine::{self, Cmd, Snapshot};
+use cfuc::hw::{amdcpu, aura, hid, nvml, pawnio::PawnIo, smbus, superio, sysinfo};
+use cfuc::{lighting, takeover};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let num = |i: usize, default: u64| args.get(i).and_then(|s| s.parse().ok()).unwrap_or(default);
+    match args.first().map(String::as_str) {
+        Some("scan") | None => scan(),
+        Some("watch") => watch(num(1, 5) as u32),
+        Some("engine") => run_engine(Config::default(), num(1, 5), |_, _| {}),
+        Some("fan") => {
+            let (Some(id), Some(duty)) = (args.get(1).cloned(), args.get(2).and_then(|s| s.parse::<f32>().ok())) else {
+                return eprintln!("usage: fan <id> <duty> [seconds]");
+            };
+            let secs = num(3, 8);
+            let mut applied = false;
+            run_engine(Config::default(), secs + 4, move |shared, snap| {
+                if !applied && snap.tick >= 2 {
+                    let mut cfg = shared.config.write().unwrap();
+                    match cfg.fans.get_mut(&id) {
+                        Some(f) => {
+                            f.mode = FanMode::Fixed;
+                            f.fixed = duty;
+                            println!(">>> {id} fixed at {duty} %");
+                        }
+                        None => println!(">>> no fan with id {id}"),
+                    }
+                    applied = true;
+                }
+                if applied && snap.tick == secs + 2 {
+                    let mut cfg = shared.config.write().unwrap();
+                    cfg.fans.values_mut().for_each(|f| f.mode = FanMode::Auto);
+                    println!(">>> back to automatic");
+                }
+            });
+        }
+        Some("calibrate") => calibrate(None),
+        Some("recommend") => calibrate(Some(match args.get(1).map(String::as_str) {
+            Some("silent") => Profile::Silent,
+            Some("performance") => Profile::Performance,
+            _ => Profile::Balanced,
+        })),
+        Some("light") => {
+            let effect = match args.get(1).map(|s| s.to_ascii_lowercase()).as_deref() {
+                Some("static") => Effect::Static,
+                Some("gradient") => Effect::Gradient,
+                Some("breathing") => Effect::Breathing,
+                Some("cycle") => Effect::Cycle,
+                Some("comet") => Effect::Comet,
+                Some("temperature") => Effect::Temperature,
+                _ => Effect::Wave,
+            };
+            let mut cfg = Config::default();
+            cfg.lighting.enabled = true;
+            cfg.lighting.effect = effect;
+            run_engine(cfg, num(2, 8), |shared, snap| {
+                if snap.tick % 3 == 1 {
+                    for d in shared.rgb.lock().unwrap().iter() {
+                        println!(
+                            "    rgb {} | {} | zones {:?} | error {:?}",
+                            d.name,
+                            d.detail,
+                            d.zones.iter().map(|z| (z.id.as_str(), z.fixed_leds)).collect::<Vec<_>>(),
+                            d.error
+                        );
+                    }
+                }
+            });
+        }
+        Some("autostart") => {
+            // Registers THIS executable, so only use it to check that Task
+            // Scheduler accepts the definition, then switch it off again.
+            use cfuc::autostart;
+            match args.get(1).map(String::as_str) {
+                Some("on") => println!("enable: {:?}", autostart::enable()),
+                Some("off") => println!("disable: {:?}", autostart::disable()),
+                _ => {}
+            }
+            println!("state: {:?}", autostart::state());
+        }
+        Some("guard") => {
+            // Runs the engine with the named programs as takeover targets and
+            // lighting on: they are stopped at start, kept stopped, and the
+            // services are started again on exit.
+            let secs = num(1, 12);
+            let mut cfg = Config::default();
+            cfg.takeover.targets = args[2.min(args.len())..].to_vec();
+            cfg.takeover.guard = true;
+            cfg.lighting.enabled = true;
+            run_engine(cfg, secs, |shared, snap| {
+                if snap.tick % 2 == 0 {
+                    let running: Vec<&str> = snap.conflicts.iter().filter(|c| c.running).map(|c| c.name.as_str()).collect();
+                    println!("    still running: {running:?} busy={}", snap.busy);
+                    for d in shared.rgb.lock().unwrap().iter() {
+                        println!("    rgb {} error {:?}", d.name, d.error);
+                    }
+                }
+            });
+        }
+        Some("identify") => {
+            let Some(id) = args.get(1).cloned() else { return eprintln!("usage: identify <id>") };
+            let mut sent = false;
+            run_engine(Config::default(), 14, move |shared, snap| {
+                if !sent && snap.tick >= 2 {
+                    shared.send(Cmd::Identify(id.clone()));
+                    sent = true;
+                }
+            });
+        }
+        Some("reset-header") => {
+            // Recovery tool: put one motherboard header back into a firmware
+            // control mode by hand, e.g. `reset-header 1 0x40`.
+            let index = args.get(1).and_then(|s| s.parse::<usize>().ok());
+            let mode = args.get(2).and_then(|s| u8::from_str_radix(s.trim_start_matches("0x"), 16).ok());
+            let (Some(index), Some(mode)) = (index, mode) else {
+                return eprintln!("usage: reset-header <header index from 0> <mode register in hex>");
+            };
+            match superio::detect().driver {
+                Some(mut drv) => println!("header {index} mode -> 0x{mode:02X}: {}", drv.force_restore(index, mode, None)),
+                None => println!("no supported fan controller"),
+            }
+        }
+        Some("smbus-probe") => {
+            // Read-only look at the memory slots' SMBus addresses.
+            match smbus::Piix4::open() {
+                Ok(bus) => {
+                    let Some(_guard) = bus.lock(2000) else { return println!("SMBus is held by another program") };
+                    let previous = bus.select_primary_port();
+                    println!("io base 0x{:04X}, selected port before: {previous:?}", bus.io_base);
+                    let present: Vec<String> =
+                        (0x08u8..0x78).filter(|&a| bus.probe(a)).map(|a| format!("0x{a:02X}")).collect();
+                    println!("addresses that answer: {}", present.join(" "));
+                    for base in [0x50u8, 0x60] {
+                        for slot in 0..8u8 {
+                            let a = base + slot;
+                            let ack = bus.probe(a);
+                            let w1 = bus.read_word_data(a, 0x01);
+                            let w6 = bus.read_word_data(a, 0x06);
+                            if ack || w1.is_ok() {
+                                println!("0x{a:02X}: receive-byte ack={ack} word[1]={w1:04X?} word[6]={w6:04X?}");
+                            }
+                        }
+                    }
+                    if let Ok(p) = previous {
+                        bus.restore_port(p);
+                    }
+                }
+                Err(e) => println!("unavailable: {e}"),
+            }
+        }
+        Some("conflicts") => {
+            for c in takeover::scan() {
+                println!(
+                    "{:?} {:32} running={} start={:?} claims={:?} | {}",
+                    c.kind, c.name, c.running, c.start_type, c.claims, c.label
+                );
+            }
+        }
+        Some("takeover") => {
+            for name in &args[1..] {
+                println!("{name}: {:?}", takeover::stop(name));
+            }
+        }
+        Some("release") => {
+            for name in &args[1..] {
+                println!("{name}: {:?}", takeover::start_service(name));
+            }
+        }
+        Some(other) => eprintln!("unknown command: {other}"),
+    }
+}
+
+fn print_snapshot(snap: &Snapshot) {
+    let temps: Vec<String> = snap
+        .temps
+        .iter()
+        .filter(|t| t.primary)
+        .map(|t| format!("{} {}", t.label, t.value.map(|v| format!("{v:.1}")).unwrap_or_else(|| "-".into())))
+        .collect();
+    println!("[{:>3}] {}", snap.tick, temps.join(" | "));
+    for f in &snap.fans {
+        if f.rpm.unwrap_or(0) == 0 && !f.controlled && f.target.is_none() {
+            continue;
+        }
+        println!(
+            "      {:7} {:22} rpm {:>5} duty {:>5} target {:>5} ctl={} contention={}",
+            f.id,
+            f.hw_label,
+            f.rpm.map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
+            f.duty.map(|v| format!("{v:.0}%")).unwrap_or_else(|| "-".into()),
+            f.target.map(|v| format!("{v:.0}%")).unwrap_or_else(|| "-".into()),
+            f.controlled,
+            f.contention
+        );
+    }
+    if let Some(p) = &snap.calibration {
+        println!("      calibration {:.0} % · {}", p.fraction * 100.0, p.text);
+    }
+    if let Some(f) = &snap.failsafe {
+        println!("      FAILSAFE: {f}");
+    }
+}
+
+/// Runs the real engine with an in-memory configuration for `seconds`,
+/// calling `each` after every new snapshot. Always hands the hardware back.
+fn run_engine(mut config: Config, seconds: u64, mut each: impl FnMut(&Arc<engine::Shared>, &Snapshot)) {
+    config.sanitize();
+    config.takeover.restore_on_exit = true;
+    let lights = config.lighting.enabled;
+    let shared = engine::start(config, false);
+    if lights {
+        lighting::start(&shared);
+    }
+    let end = Instant::now() + Duration::from_secs(seconds);
+    let mut last_tick = 0;
+    let mut last_message = 0;
+    while Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(100));
+        let snap = shared.snapshot();
+        if snap.tick == last_tick {
+            continue;
+        }
+        last_tick = snap.tick;
+        if snap.tick == 1 {
+            println!("board {} | cpu {} (limit {} C)", snap.system.board, snap.system.cpu, snap.system.cpu_limit);
+            for n in &snap.system.notes {
+                println!("note: {n}");
+            }
+        }
+        print_snapshot(&snap);
+        if let Some((serial, text)) = &snap.message {
+            if *serial != last_message {
+                last_message = *serial;
+                println!(">>> {text}");
+            }
+        }
+        each(&shared, &snap);
+    }
+    shared.shutdown();
+    println!("engine stopped, hardware handed back");
+}
+
+fn calibrate(then: Option<Profile>) {
+    let mut started = false;
+    let mut finished_at: Option<u64> = None;
+    let mut applied = false;
+    let tail = if then.is_some() { 22 } else { 3 };
+    run_engine(Config::default(), 75 + tail, move |shared, snap| {
+        if !started && snap.tick >= 2 {
+            shared.send(Cmd::Calibrate);
+            started = true;
+            return;
+        }
+        if started && finished_at.is_none() && snap.calibration.is_none() && snap.tick > 4 {
+            finished_at = Some(snap.tick);
+            let cfg = shared.config.read().unwrap();
+            for (id, f) in &cfg.fans {
+                if let Some(c) = &f.calibration {
+                    println!("    {id} \"{}\" {:?} responds={} samples {:?}", f.name, f.category, c.responds, c.samples);
+                } else {
+                    println!("    {id} \"{}\" {:?} seen={} (no measurement)", f.name, f.category, f.seen);
+                }
+            }
+        }
+        if let (Some(profile), Some(_), false) = (then, finished_at, applied) {
+            applied = true;
+            let mut cfg = shared.config.write().unwrap();
+            let n = engine::apply_recommended(&mut cfg, snap, profile);
+            println!(">>> applied {profile:?} curves to {n} fans");
+            for (id, f) in &cfg.fans {
+                if f.mode == FanMode::Curve {
+                    println!("    {id} \"{}\" sources {:?} points {:?} stop={}", f.name, f.curve.sources, f.curve.points, f.allow_stop);
+                }
+            }
+        }
+    });
+}
+
+fn scan() {
+    let sys = sysinfo::read();
+    let cpu = amdcpu::cpuid();
+    println!("== System ==");
+    println!("board   : {} {}", sys.board_vendor, sys.board_model);
+    println!("bios    : {}", sys.bios_version);
+    println!("cpu     : {} ({} family 0x{:X} model 0x{:X})", cpu.brand, cpu.vendor, cpu.family, cpu.model);
+    println!("tj limit: {} C", amdcpu::thermal_limit(&cpu));
+    for m in &sys.memory {
+        println!(
+            "memory  : {} | {} | {} | {} MB | {}",
+            m.locator,
+            m.manufacturer,
+            m.part_number,
+            m.size_mb,
+            if m.ddr5 { "DDR5" } else { "other" }
+        );
+    }
+
+    println!("\n== PawnIO ==");
+    println!("available: {}", PawnIo::available());
+
+    println!("\n== CPU temperature ==");
+    match amdcpu::AmdCpu::open(&cpu) {
+        Ok(c) => println!("Tctl: {:?}", c.temperature()),
+        Err(e) => println!("unavailable: {e}"),
+    }
+
+    println!("\n== Super I/O ==");
+    let det = superio::detect();
+    if let Some(e) = &det.error {
+        println!("error: {e}");
+    }
+    for c in &det.chips {
+        println!(
+            "chip {} id 0x{:04X} at port 0x{:02X} base {:?} supported={} verified={} {}",
+            c.name,
+            c.id,
+            c.port,
+            c.base.map(|b| format!("0x{b:04X}")),
+            c.supported,
+            c.verified,
+            c.note
+        );
+    }
+    if let Some(mut drv) = det.driver {
+        for pass in 0..2 {
+            match drv.update() {
+                Some(r) => {
+                    println!("-- reading {pass} --");
+                    for i in 0..drv.fan_count() {
+                        println!(
+                            "fan {} ({:8}) rpm {:>6} duty {:5.1}% mode 0x{:02X}",
+                            i + 1,
+                            superio::FAN_PIN_NAMES[i],
+                            r.rpm[i].map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
+                            r.duty[i],
+                            r.mode[i]
+                        );
+                    }
+                    for (key, label, t) in &r.temps {
+                        println!("temp {key:8} {label:22} {t:.1} C");
+                    }
+                }
+                None => println!("-- reading {pass}: bus busy or invalid --"),
+            }
+            std::thread::sleep(Duration::from_millis(1000));
+        }
+    }
+
+    println!("\n== NVIDIA ==");
+    match nvml::Nvml::open() {
+        Ok(n) => {
+            println!("fan control available: {}", n.can_control());
+            for (i, g) in n.gpus.iter().enumerate() {
+                let r = n.read(i);
+                println!(
+                    "gpu {i}: {} | fans {} | duty range {:?} | temp {:?} load {:?} power {:?}",
+                    g.name, g.fan_count, g.duty_range, r.temp, r.load, r.power_w
+                );
+                for (f, (duty, rpm)) in r.fans.iter().enumerate() {
+                    println!("  fan {f}: duty {duty:?} rpm {rpm:?}");
+                }
+            }
+        }
+        Err(e) => println!("unavailable: {e}"),
+    }
+
+    println!("\n== HID devices ==");
+    let devices = hid::enumerate();
+    for d in &devices {
+        println!(
+            "{:04X}:{:04X} usage {:04X}:{:04X} in {:3} out {:3} | {} | {} | {}",
+            d.vid,
+            d.pid,
+            d.usage_page,
+            d.usage,
+            d.input_len,
+            d.output_len,
+            hid::vendor_name(d.vid).unwrap_or("?"),
+            d.manufacturer,
+            d.product
+        );
+    }
+
+    println!("\n== ASUS Aura USB ==");
+    match aura::find(&devices) {
+        Some(info) => match aura::AuraUsb::open(info) {
+            Ok(a) => {
+                println!("firmware: {}", a.firmware);
+                for z in &a.zones {
+                    println!("zone: {} fixed_leds={:?}", z.name, z.fixed_leds);
+                }
+                for row in a.config.chunks(6) {
+                    println!("  cfg {}", row.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" "));
+                }
+            }
+            Err(e) => println!("open failed: {e}"),
+        },
+        None => println!("no controller found"),
+    }
+
+    println!("\n== SMBus / memory lighting ==");
+    match smbus::Piix4::open() {
+        Ok(bus) => {
+            println!("controller io base 0x{:04X}", bus.io_base);
+            if sys.has_fury_ddr5() {
+                match smbus::FuryRam::detect(bus) {
+                    Ok(Some(f)) => println!("Kingston FURY RGB modules at {:02X?} ({} LEDs)", f.addresses, f.led_count()),
+                    Ok(None) => println!("Kingston FURY modules have no lighting controller (non-RGB kit)"),
+                    Err(e) => println!("Kingston FURY: {e}"),
+                }
+            } else {
+                println!("no supported RGB memory in the SMBIOS table; bus left untouched");
+            }
+        }
+        Err(e) => println!("unavailable: {e}"),
+    }
+
+    println!("\n== Other fan / RGB software ==");
+    for c in takeover::scan() {
+        println!("{:?} {:32} running={} start={:?} | {}", c.kind, c.name, c.running, c.start_type, c.label);
+    }
+}
+
+fn watch(seconds: u32) {
+    let cpu_id = amdcpu::cpuid();
+    let cpu = amdcpu::AmdCpu::open(&cpu_id).ok();
+    let mut sio = superio::detect().driver;
+    let gpu = nvml::Nvml::open().ok();
+    for _ in 0..seconds {
+        let mut line = String::new();
+        if let Some(t) = cpu.as_ref().and_then(|c| c.temperature()) {
+            line += &format!("cpu {t:.1}C ");
+        }
+        if let Some(g) = &gpu {
+            let r = g.read(0);
+            line += &format!("gpu {:?}C {:?} ", r.temp, r.fans);
+        }
+        if let Some(r) = sio.as_mut().and_then(|s| s.update()) {
+            for i in 0..7 {
+                if r.rpm[i].unwrap_or(0) > 0 || r.mode[i] == 0 {
+                    line += &format!("| f{} {:?}rpm {:.0}% m{:02X} ", i + 1, r.rpm[i], r.duty[i], r.mode[i]);
+                }
+            }
+        }
+        println!("{line}");
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
