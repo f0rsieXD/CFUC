@@ -28,7 +28,7 @@
 | **Light on resources** | Measured on a 24-thread Ryzen 9 7900X: hidden in the tray about 30 MB of memory and about 1 % of one CPU core; with the window open about 105 MB and 1-2 % of one core. |
 | **About page** | Version, license, links to this repository and a "Copy system info" button for bug reports. |
 
-![Curve editor](docs/screenshots/cooling.png)
+![Dragging a fan-curve point, then applying the Silent, Performance and Balanced presets](docs/media/cfuc-curve-editor.gif)
 ![Lighting](docs/screenshots/lighting.png)
 
 ## Download and install
