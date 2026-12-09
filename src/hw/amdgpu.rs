@@ -40,6 +40,16 @@ use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, 
 
 const API_NAME: &str = "AMD driver interface (ADLX)";
 
+/// Models a tester has run fan control on, with what they confirmed. A card
+/// that is not listed here is still supported, just not yet tested.
+const TESTED_MODELS: &[(&str, &str)] =
+    &[("RX 5700 XT", "a tester confirmed a fixed 100 % fan speed and the return to automatic on this model")];
+
+fn tested_note(card_name: &str) -> Option<&'static str> {
+    let name = card_name.to_ascii_uppercase();
+    TESTED_MODELS.iter().find(|(model, _)| name.contains(model)).map(|(_, note)| *note)
+}
+
 // ---------------------------------------------------------------------------------------------
 // Fan curve logic (pure, independent of the driver)
 // ---------------------------------------------------------------------------------------------
@@ -1116,6 +1126,10 @@ fn open_card(session: &Session, gpu: Iface, index: u32, saved_path: Option<&Path
     }
 
     let limits = fan.as_ref().map(FanControl::limits);
+    let tested = if fan.is_some() { tested_note(&name) } else { None };
+    if note.is_empty() {
+        note = tested.unwrap_or_default().into();
+    }
     let desc = GpuDesc {
         name,
         vendor: Vendor::Amd,
@@ -1124,7 +1138,7 @@ fn open_card(session: &Session, gpu: Iface, index: u32, saved_path: Option<&Path
         duty_range: limits.map_or((0.0, 100.0), |l| (l.speed.0 as f32, l.speed.1 as f32)),
         integrated,
         can_control: fan.is_some(),
-        verified: false,
+        verified: tested.is_some(),
         note,
     };
     let sensors = AdlxSensors { perf, gpu: g, max_rpm };

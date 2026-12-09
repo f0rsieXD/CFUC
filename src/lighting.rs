@@ -6,7 +6,7 @@
 
 use crate::config::ZoneConfig;
 use crate::engine::{RgbDevice, RgbZone, Shared};
-use crate::hw::{aura, hid, smbus, sysinfo};
+use crate::hw::{aura, hid, mystic, smbus, sysinfo};
 use crate::rgb;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -20,6 +20,9 @@ pub fn start(shared: &Arc<Shared>) {
     shared.add_thread(h);
     let s = shared.clone();
     let h = std::thread::Builder::new().name("memory-rgb".into()).spawn(move || fury_thread(s)).expect("memory thread");
+    shared.add_thread(h);
+    let s = shared.clone();
+    let h = std::thread::Builder::new().name("mystic".into()).spawn(move || mystic_thread(s)).expect("mystic thread");
     shared.add_thread(h);
 }
 
@@ -378,6 +381,155 @@ fn fury_thread(shared: Arc<Shared>) {
             // already folded into the rendered colors.
             if go && !ram.apply(&all, 100) {
                 pause = Duration::from_millis(1000);
+            }
+        }
+        if !nap(&shared, pause, generation) {
+            break;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+
+const MYSTIC_ID: &str = "mystic";
+const MYSTIC_ZONE: &str = "mystic:board";
+const MYSTIC_NAME: &str = "MSI Mystic Light motherboard controller";
+/// Colour changes go out at most this often. MSI's controller firmware has had
+/// trouble with third-party programs, so it is never hammered.
+const MYSTIC_MIN_INTERVAL: Duration = Duration::from_millis(400);
+
+fn mystic_problem(shared: &Shared, error: String) -> Option<mystic::MysticLight> {
+    publish(
+        shared,
+        RgbDevice {
+            id: MYSTIC_ID.into(),
+            name: MYSTIC_NAME.into(),
+            detail: "USB · experimental".into(),
+            zones: Vec::new(),
+            error: Some(error),
+        },
+    );
+    None
+}
+
+fn open_mystic(shared: &Shared) -> Option<mystic::MysticLight> {
+    let devices = hid::enumerate();
+    let Some(info) = mystic::find(&devices) else {
+        unpublish(shared, MYSTIC_ID);
+        return None;
+    };
+    let dev = match hid::HidDevice::open(info) {
+        Ok(d) => d,
+        Err(e) => return mystic_problem(shared, e),
+    };
+    match mystic::MysticLight::open(dev) {
+        Ok(light) => {
+            let zones = vec![RgbZone {
+                id: MYSTIC_ZONE.into(),
+                name: format!("All lit board zones ({}), one colour", light.zones()),
+                fixed_leds: Some(1),
+                max_leds: 1,
+            }];
+            ensure_zone_configs(shared, &zones);
+            publish(
+                shared,
+                RgbDevice {
+                    id: MYSTIC_ID.into(),
+                    name: MYSTIC_NAME.into(),
+                    detail: format!("USB · {:?} report · experimental, untested", light.layout()),
+                    zones,
+                    error: None,
+                },
+            );
+            Some(light)
+        }
+        Err(e) => mystic_problem(shared, e),
+    }
+}
+
+/// Drives a supported MSI Mystic Light motherboard. Does nothing at all (not
+/// even listing the USB devices) until the user switches the experimental
+/// option on, and gives the controller back its own settings when it is
+/// switched off, when lighting control is turned off and when CFUC quits.
+fn mystic_thread(shared: Arc<Shared>) {
+    let epoch = Instant::now();
+    let mut generation = shared.rgb_generation.load(Ordering::SeqCst);
+    let mut device: Option<mystic::MysticLight> = None;
+    let mut shown = false;
+    let mut retry_at = Instant::now();
+    let mut sent: Option<(Rgb, Instant)> = None;
+    let mut frame: Vec<Rgb> = Vec::new();
+
+    loop {
+        if shared.quit.load(Ordering::SeqCst) {
+            break;
+        }
+        let wanted = shared.config.read().unwrap_or_else(|e| e.into_inner()).general.experimental_mystic_light;
+        if !wanted {
+            if device.is_some() || shown {
+                device = None; // gives the board its own settings back
+                unpublish(&shared, MYSTIC_ID);
+                shown = false;
+                sent = None;
+            }
+            generation = shared.rgb_generation.load(Ordering::SeqCst);
+            retry_at = Instant::now();
+            if !nap(&shared, Duration::from_millis(500), generation) {
+                break;
+            }
+            continue;
+        }
+
+        let g = shared.rgb_generation.load(Ordering::SeqCst);
+        if g != generation {
+            generation = g;
+            device = None;
+            sent = None;
+            retry_at = Instant::now();
+        }
+        if device.is_none() && Instant::now() >= retry_at {
+            device = open_mystic(&shared);
+            shown = true;
+            sent = None;
+            retry_at = Instant::now() + Duration::from_secs(30);
+        }
+
+        let mut pause = Duration::from_millis(500);
+        if let Some(light) = device.as_mut() {
+            let snapshot = shared.snapshot();
+            let mut color = None;
+            {
+                let cfg = shared.config.read().unwrap_or_else(|e| e.into_inner());
+                let l = &cfg.lighting;
+                let zone_on = l.zones.get(MYSTIC_ZONE).map(|z| z.enabled).unwrap_or(true);
+                if l.enabled && zone_on {
+                    rgb::render(l, epoch.elapsed().as_secs_f64(), 1, snapshot.temp(&l.temp_source), &mut frame);
+                    color = frame.first().copied();
+                    if l.effect.animated() {
+                        pause = Duration::from_millis(250);
+                    }
+                }
+            }
+            match color {
+                Some(c) => {
+                    let due = sent.is_none_or(|(last, at)| last != c && at.elapsed() >= MYSTIC_MIN_INTERVAL);
+                    if due {
+                        if light.set_color(c) {
+                            sent = Some((c, Instant::now()));
+                        } else {
+                            device = None;
+                            sent = None;
+                            retry_at = Instant::now() + Duration::from_secs(10);
+                            mystic_problem(&shared, "the controller stopped accepting data".into());
+                        }
+                    }
+                }
+                None => {
+                    // Lighting control or this zone is off: the board shows its own settings again.
+                    if sent.take().is_some() {
+                        light.restore();
+                    }
+                }
             }
         }
         if !nap(&shared, pause, generation) {

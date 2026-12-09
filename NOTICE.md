@@ -62,9 +62,9 @@ CFUC is an independent implementation written in Rust. It does not include or li
 
 | Project | License | What CFUC learned from it |
 | --- | --- | --- |
-| [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) | MPL-2.0 | Super I/O detection, Nuvoton NCT679x fan and temperature registers, AMD SMN temperature access, the PawnIO call conventions |
+| [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) | MPL-2.0 | Super I/O detection, Nuvoton NCT679x fan and temperature registers, ITE IT87xx fan, output and temperature registers (the order of the control writes included), AMD SMN temperature access, the PawnIO call conventions |
 | [AMD ADLX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/ADLX) | MIT | The ADLX interface layout and call sequences used for Radeon sensors and fan curves |
-| [OpenRGB](https://openrgb.org/) | GPL-2.0-or-later | ASUS Aura USB controller protocol, Kingston FURY memory lighting protocol |
+| [OpenRGB](https://openrgb.org/) | GPL-2.0-or-later | ASUS Aura USB controller protocol, Kingston FURY memory lighting protocol, MSI Mystic Light motherboard USB report layouts and the list of board product ids |
 | [PawnIO.Modules](https://github.com/namazso/PawnIO.Modules) | LGPL-2.1-or-later | The embedded modules and the function interface of each |
 | Linux kernel `i2c-piix4` (through PawnIO's SMBus module) | GPL-2.0 | SMBus controller behaviour |
 

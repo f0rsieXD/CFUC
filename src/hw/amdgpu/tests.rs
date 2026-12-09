@@ -33,6 +33,16 @@ fn stock() -> Vec<Point> {
 // ---------------------------------------------------------------------------------------------
 
 #[test]
+fn only_the_model_a_tester_ran_counts_as_tested() {
+    assert!(tested_note("AMD Radeon RX 5700 XT").is_some());
+    assert!(tested_note("AMD Radeon(TM) RX 5700 XT 50th Anniversary").is_some());
+    // Same family, different card: not tested.
+    assert!(tested_note("AMD Radeon RX 5700").is_none());
+    assert!(tested_note("AMD Radeon RX 9060 XT").is_none());
+    assert!(tested_note("AMD Radeon(TM) Graphics").is_none());
+}
+
+#[test]
 fn flat_curve_is_valid_for_many_ranges() {
     let mut built = 0;
     for n in 2..=8usize {

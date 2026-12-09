@@ -322,13 +322,15 @@ struct Engine {
     shared: Arc<Shared>,
     rx: mpsc::Receiver<Cmd>,
     tx: mpsc::Sender<Cmd>,
-    sio: Option<superio::Nct67xx>,
+    sio: Option<Box<dyn superio::FanChip>>,
     cpu: Option<amdcpu::AmdCpu>,
     gpu: Option<Gpus>,
     system: Arc<SystemSummary>,
     fans: Vec<FanRt>,
     last_sio: Option<superio::SioReadings>,
     sio_misses: u32,
+    /// Whether the experimental-chip switch from the settings has been applied.
+    experimental: bool,
     held: HashMap<String, (f32, u32)>,
     calib: Option<Calib>,
     identify: Option<(String, Instant)>,
@@ -366,6 +368,7 @@ impl Engine {
             fans: Vec::new(),
             last_sio: None,
             sio_misses: 0,
+            experimental: false,
             held: HashMap::new(),
             calib: None,
             identify: None,
@@ -389,7 +392,7 @@ impl Engine {
     /// Keeps the on-disk record of controlled fans in step with reality.
     fn write_journal(&mut self) {
         let current = Journal {
-            chip: self.sio.as_ref().map(|s| s.chip.to_string()).unwrap_or_default(),
+            chip: self.sio.as_ref().map(|s| s.chip().to_string()).unwrap_or_default(),
             headers: self.sio.as_ref().map(|s| s.saved_state()).unwrap_or_default(),
             gpu_fans: self.gpu.as_ref().map(|g| g.controlled()).unwrap_or_default(),
         };
@@ -422,7 +425,7 @@ impl Engine {
         let mut all_ok = true;
         let mut restored = false;
         if !journal.headers.is_empty() {
-            match self.sio.as_mut().filter(|s| s.chip == journal.chip) {
+            match self.sio.as_mut().filter(|s| s.chip() == journal.chip) {
                 Some(sio) => {
                     for (index, mode, command) in &journal.headers {
                         // A header recorded as "manual" is given full speed
@@ -453,6 +456,22 @@ impl Engine {
             let _ = std::fs::remove_file(&path);
         }
         restored
+    }
+
+    /// Passes the settings' experimental switch on to the fan chip. Switching it
+    /// off hands every fan back at once, so nothing is left at a manual speed
+    /// that CFUC is no longer allowed to maintain.
+    fn apply_experimental(&mut self) {
+        let on = self.shared.config.read().unwrap_or_else(|e| e.into_inner()).general.experimental_ite_control;
+        if on != self.experimental {
+            if let Some(sio) = self.sio.as_mut() {
+                sio.allow_experimental(on);
+                if !on {
+                    sio.restore_all();
+                }
+            }
+            self.experimental = on;
+        }
     }
 
     /// Name shown for a graphics card's temperature: plain "GPU" when there is
@@ -648,6 +667,8 @@ impl Engine {
                 summary.notes.push(e);
             }
             self.sio = det.driver;
+            self.experimental = false; // a new chip object starts with the switch off
+            self.apply_experimental();
             if self.sio.is_none() {
                 let reason = summary
                     .chips
@@ -680,7 +701,7 @@ impl Engine {
                 fans.push(FanRt {
                     id: format!("mb:{i}"),
                     origin: Origin::Motherboard(i),
-                    hw_label: format!("Header {} · {}", i + 1, superio::FAN_PIN_NAMES[i]),
+                    hw_label: format!("Header {} · {}", i + 1, sio.pin_name(i)),
                     duty_min: 0.0,
                     shaper: Shaper::default(),
                     last_cmd: None,
@@ -1158,6 +1179,7 @@ impl Engine {
         let cpu_temp = self.hold("cpu", cpu_raw);
         let gpu_r: Vec<GpuReadings> =
             self.gpu.as_ref().map(|g| (0..g.gpus.len()).map(|i| g.read(i)).collect()).unwrap_or_default();
+        self.apply_experimental();
         let sio_fresh = self.sio.as_mut().and_then(|s| s.update());
         let sio_ok = sio_fresh.is_some();
         if self.sio.is_some() {
@@ -1203,7 +1225,7 @@ impl Engine {
             for f in &mut self.fans {
                 if let Origin::Motherboard(i) = f.origin {
                     if f.bios_duty.is_none() && r.mode[i] != 0 {
-                        f.bios_duty = Some(r.duty[i]);
+                        f.bios_duty = r.duty[i];
                     }
                     if r.rpm[i].is_some_and(|v| v > 0) {
                         spinning.push(f.id.clone());
@@ -1339,7 +1361,7 @@ impl Engine {
                                     // Start the ramp from where the fan is
                                     // now, so taking over never jolts it.
                                     let current = match f.origin {
-                                        Origin::Motherboard(i) => self.last_sio.as_ref().map(|r| r.duty[i]),
+                                        Origin::Motherboard(i) => self.last_sio.as_ref().and_then(|r| r.duty[i]),
                                         Origin::Gpu { gpu, fan } => {
                                             gpu_r.get(gpu).and_then(|r| r.fans.get(fan as usize)).and_then(|x| x.0)
                                         }
@@ -1393,12 +1415,17 @@ impl Engine {
                     if !sio_ok {
                         continue; // bus busy this cycle; keep what is applied
                     }
+                    // A fan that can only be read (or that sits behind the switched-off
+                    // experimental option) is never written to.
+                    if !sio.controllable(i) {
+                        continue;
+                    }
                     let r = self.last_sio.as_ref().expect("fresh reading");
                     match *target {
                         Some(mut duty) => {
                             // A stopped fan may not start at a low duty:
                             // give it a short push first.
-                            let stopped = r.rpm[i] == Some(0) && r.duty[i] < 1.0;
+                            let stopped = r.rpm[i] == Some(0) && r.duty[i].is_none_or(|d| d < 1.0);
                             if duty > 0.0 && duty < 35.0 && stopped && f.kick_until.is_none() {
                                 f.kick_until = Some(now + Duration::from_secs(2));
                             }
@@ -1411,7 +1438,9 @@ impl Engine {
                             // Someone put the header back into an automatic
                             // mode, or the output drifted from what we set.
                             let overridden = f.last_cmd.is_some() && r.mode[i] != 0;
-                            let drifted = f.last_cmd.is_some_and(|c| (r.duty[i] - c as f32 / 2.55).abs() > 1.5);
+                            let drifted = f
+                                .last_cmd
+                                .is_some_and(|c| r.duty[i].is_some_and(|d| (d - c as f32 / 2.55).abs() > 1.5));
                             if overridden {
                                 f.contention += 1;
                             }
@@ -1474,7 +1503,7 @@ impl Engine {
                 let (rpm, duty, controlled) = match f.origin {
                     Origin::Motherboard(i) => (
                         self.last_sio.as_ref().and_then(|r| r.rpm[i]),
-                        self.last_sio.as_ref().map(|r| r.duty[i]),
+                        self.last_sio.as_ref().and_then(|r| r.duty[i]),
                         self.sio.as_ref().is_some_and(|s| s.is_controlled(i)),
                     ),
                     Origin::Gpu { gpu, fan } => {
@@ -1486,10 +1515,12 @@ impl Engine {
                         )
                     }
                 };
+                // A motherboard fan that can only be read says so on its tile.
+                let read_only = matches!(f.origin, Origin::Motherboard(i) if self.sio.as_ref().is_some_and(|s| !s.controllable(i)));
                 FanState {
                     id: f.id.clone(),
                     origin: f.origin,
-                    hw_label: f.hw_label.clone(),
+                    hw_label: if read_only { format!("{} · monitor only", f.hw_label) } else { f.hw_label.clone() },
                     rpm,
                     duty,
                     target: *target,

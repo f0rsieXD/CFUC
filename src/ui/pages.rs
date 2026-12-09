@@ -11,7 +11,7 @@ use crate::config::{builtin_palettes, Category, Config, Effect, FanMode, Palette
 use crate::curve::{self, Thermal};
 use crate::engine::{self, Cmd, FanState, Origin, Shared, Snapshot, TempKind, TempState};
 use crate::hw::gpu::Vendor;
-use crate::hw::{aura, hid};
+use crate::hw::{aura, hid, mystic};
 use crate::rgb;
 use crate::takeover::{self, Kind};
 use eframe::egui::{self, vec2, Align, Color32, CursorIcon, Layout, Margin, RichText, Sense, StrokeKind, Ui};
@@ -1027,7 +1027,7 @@ pub fn lighting(ui: &mut Ui, st: &mut UiState, cfg: &mut Config, snap: &Snapshot
                         ui.label(&z.name);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| match z.fixed_leds {
                             Some(n) => {
-                                ui.label(dim(format!("{n} LEDs")));
+                                ui.label(dim(if n == 1 { "1 colour".to_string() } else { format!("{n} LEDs") }));
                             }
                             None => {
                                 ui.add(egui::DragValue::new(&mut zc.leds).range(1..=z.max_leds).speed(0.3).suffix(" LEDs"));
@@ -1295,6 +1295,7 @@ pub fn devices(ui: &mut Ui, st: &mut UiState, cfg: &mut Config, snap: &Snapshot,
         card(ui, |ui| {
             card_title(ui, None, "USB devices", Some("Everything that answered the HID scan."));
             let aura_ok = shared.rgb.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|d| d.id == "aura" && d.error.is_none());
+            let mystic_ok = shared.rgb.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|d| d.id == "mystic" && d.error.is_none());
             let mut seen: Vec<(u16, u16)> = Vec::new();
             egui::Grid::new("usb").num_columns(4).spacing([24.0, 6.0]).show(ui, |ui| {
                 for d in &sys.hid {
@@ -1314,6 +1315,12 @@ pub fn devices(ui: &mut Ui, st: &mut UiState, cfg: &mut Config, snap: &Snapshot,
                             pill(ui, "Lighting driven by CFUC", ACCENT);
                         } else {
                             pill(ui, "Lighting controller, not connected", WARN);
+                        }
+                    } else if d.vid == mystic::MSI_VID && mystic::PIDS.contains(&d.pid) {
+                        if mystic_ok {
+                            pill(ui, "Lighting driven by CFUC (experimental)", ACCENT);
+                        } else {
+                            ui.label(small_dim("Mystic Light controller; control is off (Settings > Experimental)"));
                         }
                     } else {
                         ui.label(small_dim("No lighting or fan driver for this device"));
@@ -1434,6 +1441,28 @@ pub fn settings(ui: &mut Ui, st: &mut UiState, cfg: &mut Config, snap: &Snapshot
             ui.add_space(4.0);
             ui.add(egui::Label::new(small_dim(format!("Recognised automatically: {}.", anticheat::known_labels().join(", ")))).wrap());
             ui.hyperlink_to("What is known about each anti-cheat, and the limits of this feature", project::ANTICHEAT_URL);
+        });
+        ui.add_space(GAP - 8.0);
+
+        card(ui, |ui| {
+            card_title(
+                ui,
+                None,
+                "Experimental hardware support",
+                Some("Support that has never run on real hardware. Reading always works; these switches only decide whether CFUC may write."),
+            );
+            toggle_row(
+                ui,
+                &mut cfg.general.experimental_ite_control,
+                "Allow fan control on untested ITE chips",
+                "Motherboards with an ITE IT8613E, IT8620E, IT8625E, IT8628E, IT8631E, IT8638E, IT8665E, IT8686E, IT8688E, IT8689E or IT8696E fan chip are shown with their fan speeds only. Switch on to let CFUC also change those fans. Switching it off hands them back to the BIOS at once. The IT8655E is not affected: its fan control is on by default.",
+            );
+            toggle_row(
+                ui,
+                &mut cfg.general.experimental_mystic_light,
+                "Control MSI Mystic Light motherboard lighting",
+                "For MSI boards whose lighting controller is on OpenRGB's list of working boards. CFUC reads the controller's settings first, refuses anything that does not look right, shows one colour on every zone that is lit (no per-LED effects), never writes to its flash memory and gives the board its own lighting back when you switch this off or quit. Close MSI Center / Dragon Center first. Nobody has tried this on a real board yet and MSI's controllers have misbehaved with third-party software before: switch it on at your own risk. Graphics-card lighting is not covered.",
+            );
         });
         ui.add_space(GAP - 8.0);
 

@@ -5,6 +5,7 @@
 //!
 //!   cfuc-diag scan                     full hardware report (read-only)
 //!   cfuc-diag gpu                      graphics cards only: NVIDIA and AMD (read-only)
+//!   cfuc-diag mystic                   MSI Mystic Light motherboard controller: reads its configuration (read-only)
 //!   cfuc-diag watch [seconds]          raw readings once a second (read-only)
 //!   cfuc-diag engine [seconds]         run the engine without controlling anything
 //!   cfuc-diag fan <id> <duty> [secs]   hold one fan at a fixed duty, then hand it back
@@ -19,7 +20,7 @@
 
 use cfuc::config::{Config, Effect, FanMode, Profile};
 use cfuc::engine::{self, Cmd, Snapshot};
-use cfuc::hw::{amdcpu, aura, gpu::Gpus, hid, pawnio::PawnIo, smbus, superio, sysinfo};
+use cfuc::hw::{amdcpu, aura, gpu::Gpus, hid, mystic, pawnio::PawnIo, smbus, superio, sysinfo};
 use cfuc::{lighting, takeover};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -30,6 +31,7 @@ fn main() {
     match args.first().map(String::as_str) {
         Some("scan") | None => scan(),
         Some("gpu") => graphics(),
+        Some("mystic") => mystic_report(),
         Some("watch") => watch(num(1, 5) as u32),
         Some("engine") => run_engine(Config::default(), num(1, 5), |_, _| {}),
         Some("fan") => {
@@ -352,11 +354,11 @@ fn scan() {
                     println!("-- reading {pass} --");
                     for i in 0..drv.fan_count() {
                         println!(
-                            "fan {} ({:8}) rpm {:>6} duty {:5.1}% mode 0x{:02X}",
+                            "fan {} ({:8}) rpm {:>6} duty {:>5}% mode 0x{:02X}",
                             i + 1,
-                            superio::FAN_PIN_NAMES[i],
+                            drv.pin_name(i),
                             r.rpm[i].map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
-                            r.duty[i],
+                            r.duty[i].map_or_else(|| "-".to_string(), |d| format!("{d:.1}")),
                             r.mode[i]
                         );
                     }
@@ -458,6 +460,48 @@ fn graphics() {
     }
 }
 
+/// MSI Mystic Light motherboard controller. Reads its lighting configuration
+/// (one feature report) and says what CFUC's experimental driver would do with
+/// it. Nothing is written.
+fn mystic_report() {
+    let devices = hid::enumerate();
+    let msi: Vec<_> = devices.iter().filter(|d| d.vid == mystic::MSI_VID).collect();
+    println!("MSI USB interfaces: {}", msi.len());
+    for d in &msi {
+        println!(
+            "  {:04X}:{:04X} usage {:04X}:{:04X} | listed {} | {}",
+            d.vid,
+            d.pid,
+            d.usage_page,
+            d.usage,
+            if mystic::PIDS.contains(&d.pid) { "yes" } else { "no" },
+            d.product
+        );
+    }
+    let Some(info) = mystic::find(&devices) else {
+        println!("no supported Mystic Light motherboard controller found");
+        return;
+    };
+    println!("using {:04X}:{:04X}", info.vid, info.pid);
+    let dev = match hid::HidDevice::open(info) {
+        Ok(d) => d,
+        Err(e) => return println!("could not open it: {e}"),
+    };
+    match mystic::inspect(&dev) {
+        Ok(seen) => {
+            println!("report size: {} bytes ({:?})", seen.layout.len(), seen.layout);
+            for (offset, effect) in &seen.effects {
+                println!(
+                    "  zone record at byte {offset:3}: effect {effect:2}{}",
+                    if seen.lit.contains(offset) { "  <- would be coloured" } else { "" }
+                );
+            }
+            println!("{} zone(s) would be coloured; nothing was written", seen.lit.len());
+        }
+        Err(e) => println!("not usable: {e}"),
+    }
+}
+
 fn watch(seconds: u32) {
     let cpu_id = amdcpu::cpuid();
     let cpu = amdcpu::AmdCpu::open(&cpu_id).ok();
@@ -475,7 +519,8 @@ fn watch(seconds: u32) {
         if let Some(r) = sio.as_mut().and_then(|s| s.update()) {
             for i in 0..7 {
                 if r.rpm[i].unwrap_or(0) > 0 || r.mode[i] == 0 {
-                    line += &format!("| f{} {:?}rpm {:.0}% m{:02X} ", i + 1, r.rpm[i], r.duty[i], r.mode[i]);
+                    let duty = r.duty[i].map_or_else(|| "-".to_string(), |d| format!("{d:.0}"));
+                    line += &format!("| f{} {:?}rpm {duty}% m{:02X} ", i + 1, r.rpm[i], r.mode[i]);
                 }
             }
         }

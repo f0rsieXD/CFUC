@@ -8,6 +8,8 @@ pub mod amdgpu;
 pub mod aura;
 pub mod gpu;
 pub mod hid;
+pub mod ite87;
+pub mod mystic;
 pub mod nvml;
 pub mod pawnio;
 pub mod smbus;

@@ -27,7 +27,7 @@ body:
     attributes:
       label: CFUC version
       description: Shown in the About page and at the bottom of the sidebar.
-      placeholder: "0.1.1"
+      placeholder: "0.1.2"
     validations:
       required: true
   - type: textarea

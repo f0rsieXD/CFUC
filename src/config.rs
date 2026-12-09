@@ -308,6 +308,12 @@ pub struct General {
     pub anticheat_pause: bool,
     /// Extra program names (e.g. "game.exe") that also trigger the pause.
     pub anticheat_watch: Vec<String>,
+    /// Experimental: allow fan control on motherboard chips nobody has tested
+    /// yet (ITE chips other than the IT8655E). Off unless the user switches it on.
+    pub experimental_ite_control: bool,
+    /// Experimental: drive the lighting of a supported MSI Mystic Light
+    /// motherboard (one colour for all lit zones). Off unless the user switches it on.
+    pub experimental_mystic_light: bool,
 }
 
 impl Default for General {
@@ -318,6 +324,8 @@ impl Default for General {
             poll_ms: 1000,
             anticheat_pause: true,
             anticheat_watch: Vec::new(),
+            experimental_ite_control: false,
+            experimental_mystic_light: false,
         }
     }
 }

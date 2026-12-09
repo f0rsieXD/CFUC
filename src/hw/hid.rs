@@ -23,7 +23,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
-use windows_sys::Win32::System::IO::{CancelIo, GetOverlappedResult, OVERLAPPED};
+use windows_sys::Win32::System::IO::{CancelIo, DeviceIoControl, GetOverlappedResult, OVERLAPPED};
 
 const HIDP_STATUS_SUCCESS: i32 = 0x0011_0000;
 
@@ -198,6 +198,36 @@ impl HidDevice {
             ov.hEvent = self.event;
             let started = WriteFile(self.h, buf.as_ptr(), len as u32, null_mut(), &mut ov);
             self.finish(started, &mut ov, 250).is_some()
+        }
+    }
+
+    /// Asks the device for one feature report and returns how many bytes it
+    /// sent. This only reads: the device answers with its current state and
+    /// nothing is changed. `buf[0]` is the report id.
+    pub fn get_feature(&self, buf: &mut [u8]) -> Option<usize> {
+        /// CTL_CODE(FILE_DEVICE_KEYBOARD, 100, METHOD_OUT_DIRECT, FILE_ANY_ACCESS)
+        const IOCTL_HID_GET_FEATURE: u32 = 0x000B_0192;
+        let data = buf.as_mut_ptr();
+        unsafe {
+            let mut ov: OVERLAPPED = std::mem::zeroed();
+            ov.hEvent = self.event;
+            let started =
+                DeviceIoControl(self.h, IOCTL_HID_GET_FEATURE, data.cast(), buf.len() as u32, data.cast(), buf.len() as u32, null_mut(), &mut ov);
+            self.finish(started, &mut ov, 500)
+        }
+    }
+
+    /// Sends one feature report. `data[0]` is the report id and the whole slice
+    /// is sent as given.
+    pub fn set_feature(&self, data: &[u8]) -> bool {
+        /// CTL_CODE(FILE_DEVICE_KEYBOARD, 100, METHOD_IN_DIRECT, FILE_ANY_ACCESS)
+        const IOCTL_HID_SET_FEATURE: u32 = 0x000B_0191;
+        unsafe {
+            let mut ov: OVERLAPPED = std::mem::zeroed();
+            ov.hEvent = self.event;
+            let started =
+                DeviceIoControl(self.h, IOCTL_HID_SET_FEATURE, data.as_ptr().cast(), data.len() as u32, null_mut(), 0, null_mut(), &mut ov);
+            self.finish(started, &mut ov, 500).is_some()
         }
     }
 

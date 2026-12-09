@@ -34,7 +34,7 @@
 ## Download and install
 
 1. Open the [**Releases**](https://github.com/f0rsieXD/CFUC/releases) page and download **`CFUC-Setup-<version>.exe`**. (There is also a `portable.zip` with the program and no installer.)
-2. *Optional but recommended:* check the download. In PowerShell run `Get-FileHash .\CFUC-Setup-0.1.1.exe -Algorithm SHA256` and compare the result with `SHA256SUMS.txt` on the release page.
+2. *Optional but recommended:* check the download. In PowerShell run `Get-FileHash .\CFUC-Setup-0.1.2.exe -Algorithm SHA256` and compare the result with `SHA256SUMS.txt` on the release page.
 3. Run the installer. **Windows SmartScreen may say "unknown publisher"**: CFUC is not code-signed yet (see [the note on antivirus warnings](#antivirus-and-smartscreen-warnings)). Choose *More info -> Run anyway*.
 4. For motherboard fans and the CPU temperature CFUC needs the free **[PawnIO](https://pawnio.eu) driver**. It is separate software and is not bundled. The last page of the installer offers to install it for you with `winget`; you can also run `winget install namazso.PawnIO` yourself.
 5. Start CFUC. On first start the Dashboard walks you through three steps:
@@ -50,27 +50,39 @@ To uninstall, use *Settings -> Apps -> Computer Fan Universal Controller*. The u
 
 ## Hardware support
 
-*Supported* means the project contains a driver for it. *Verified* means it has been run against real hardware by the project. Everything else is the same code path on a different chip and may or may not work: **please report your results.**
+*Supported* means the project contains a driver for it. *Verified* means it has been run against real hardware, by the project or by a tester whose report is credited in the [changelog](CHANGELOG.md). Everything else is the same code path on a different chip and may or may not work: **please report your results.**
 
 | Hardware | Status |
 | --- | --- |
 | Nuvoton **NCT6799D** Super I/O (many ASUS, ASRock and MSI AM5 boards) | Supported, **verified** on an ASUS ROG STRIX B650E-E |
 | Nuvoton NCT6791D, 6792D, 6793D, 6795D, 6796D, 6796D-R, 6797D, 6798D | Supported with the same register map, **not verified**; shown as "untested model" |
-| ITE IT86xx / IT87xx (many Gigabyte boards), Fintek, other Nuvoton families | Detected and named, but fans are **not** controlled |
+| ITE **IT8655E** Super I/O (reported by a tester on an AMD AM4 board) | Three fan headers (speed and control) and six temperature inputs. **Not verified**: written from LibreHardwareMonitor's published register map and tested against a simulated chip, because the author has no such board; the tester's board is the first real test. The three fan inputs are listed as FAN1 to FAN3: CFUC cannot tell which motherboard header is which, so use the fan detection and rename them. |
+| Other modern ITE Super I/O chips: IT8613E, 8620E, 8625E, 8628E, 8631E, 8638E, 8665E, 8686E, 8688E, 8689E, 8696E (many Gigabyte and other boards) | Fan speeds and temperatures are read. Fan control is **experimental and off**: switch it on in *Settings -> Experimental hardware support*. **Not verified** on any of them. |
+| Older ITE chips (IT870x to IT872x), the embedded-controller kind (IT8790E, IT8792E, IT87952E), Fintek, other Nuvoton families | Detected and named, but fans are **not** controlled |
 | **NVIDIA** graphics cards | Supported through the driver's NVML interface, **verified** on an RTX 3080 |
-| **AMD Radeon** graphics cards | Temperature, hotspot, load, power and fan speed, plus fan control, through the ADLX interface of current Radeon drivers. **Not verified**: written from AMD's public SDK and tested against a simulated driver only, because the author has no Radeon card. See [AMD graphics cards](#amd-graphics-cards-possible-detection-and-function-support) and please report your results. |
+| **AMD Radeon** graphics cards | Temperature, hotspot, load, power and fan speed, plus fan control, through the ADLX interface of current Radeon drivers. **Fan control confirmed by a tester on an RX 5700 XT** (fixed 100 % and back to automatic); every other Radeon model is **not verified**. The author has no Radeon card; the code was written from AMD's public SDK. See [AMD graphics cards](#amd-graphics-cards-possible-detection-and-function-support) and please report your results. |
 | Intel graphics cards | Not supported |
 | **AMD Ryzen** CPU temperature (family 17h and newer) | Supported, **verified** on a Ryzen 9 7900X |
 | Intel CPU temperature | Not supported |
 | **ASUS Aura** USB motherboard controller (onboard LEDs, 12 V RGB and ARGB headers) | Supported. Implemented from OpenRGB's published protocol; the controller accepts the commands on the author's board. Reports from other boards are very welcome. |
+| **MSI Mystic Light** motherboard lighting (USB) | Experimental and **off by default** (*Settings -> Experimental hardware support*). One colour on every lit zone, for boards on OpenRGB's list of working boards. **Never run on a real board.** See [Experimental options](#experimental-options-off-by-default). MSI graphics-card lighting is not covered. |
 | Kingston FURY DDR5 RGB memory | A driver is included but has **never run on real modules** (the author's memory is the non-RGB kit). Marked experimental. |
 | USB fan hubs, AIO controllers, keyboards, mice, other RGB devices | Listed by the scan, no drivers yet |
 
 The Devices page shows exactly what CFUC found on your PC and why something is not controllable.
 
+## Experimental options (off by default)
+
+Two switches in *Settings -> Experimental hardware support* decide whether CFUC may **write** to hardware nobody has tested yet. Reading is never affected.
+
+- **Allow fan control on untested ITE chips.** Without it, a board with one of the modern ITE chips listed above shows its fan speeds and temperatures and nothing more. With it, CFUC can set those fans like any other. Fans are handed back to the BIOS the moment you switch it off, when CFUC quits and (through the crash record) when it next starts after a crash. If a fan behaves oddly, switch it off and please report the chip and what happened.
+- **Control MSI Mystic Light motherboard lighting.** CFUC looks for an MSI lighting controller on OpenRGB's list of working boards, reads its configuration, and continues only if that has one of the three known sizes and plausible content. It then shows one colour on every zone that is lit (zones switched off in MSI's software stay off; per-LED effects, Corsair headers and the graphics card are not touched). It never asks the controller to store anything in its flash memory, sends at most a few updates a second, and writes the board's original settings back when you switch it off, turn lighting control off or quit. MSI's lighting controllers have a history of misbehaving with third-party software, and this has **never run on a real board**: use it at your own risk and close MSI Center / Dragon Center first. `cfuc-diag mystic` shows what CFUC would do without writing anything.
+
+Both are built from other projects' published protocol notes (see [NOTICE.md](NOTICE.md)) and tested only against simulated hardware.
+
 ## AMD graphics cards: possible detection and function support
 
-> **Status: not verified.** This support (new in 0.1.1) was written from AMD's public ADLX SDK and tested only against a simulated driver, because the project has no Radeon card. It exists because a tester with a Radeon card found that CFUC 0.1.0 saw no graphics card at all. *Possible* here means what CFUC will try on a Radeon card; it is not a promise that it works on yours. **Please report what you see** (see the end of this section).
+> **Status: confirmed on one card, not verified on the rest.** This support (new in 0.1.1) was written from AMD's public ADLX SDK and tested against a simulated driver, because the project has no Radeon card. A tester then ran it on a **Radeon RX 5700 XT**: setting the fan to a fixed 100 % worked, and setting it back to automatic returned it to normal. Nothing else has been reported yet, so other models, other speeds and curves are unconfirmed. *Possible* here means what CFUC will try on a Radeon card; it is not a promise that it works on yours. **Please report what you see** (see the end of this section).
 
 ### What CFUC tries to detect
 
@@ -150,7 +162,7 @@ CFUC writes to hardware registers, so it is built to fail safe:
 
 - FACEIT's anti-cheat blocks some drivers and its [list of forbidden drivers](https://support.faceit.com/hc/en-us/articles/360014237259--Forbidden-driver-error-message-and-blocked-drivers) names `PawnIO.sys` and asks players to update PawnIO. PawnIO releases before **2.1.0** were signed with a certificate that cheat software also used; according to PawnIO's author, 2.1.0 and later carry a new signature ([discussion](https://github.com/namazso/PawnIO.Setup/issues/1); this is the author's statement, not something CFUC has verified). CFUC shows a warning and the installer offers an update when your PawnIO is older than 2.1.0.
 - I found no published statement that Riot Vanguard, Easy Anti-Cheat or BattlEye block PawnIO, and no report of anyone being banned for running fan-control software. That is the *absence of evidence*, not a guarantee: Vanguard and BattlEye are known to block drivers with known vulnerabilities, and every vendor can change its rules without notice. The usual consequence of a blocked driver is that the game refuses to start or kicks you, but that is not guaranteed either.
-- **CFUC has not been tested against any real anti-cheat.** Its pause and resume were tested with a stand-in program, not with Vanguard, EAC, BattlEye or FACEIT themselves.
+- **CFUC has hardly been tested against real anti-cheat.** Its pause and resume were tested by the author with a stand-in program. One tester then reported that the pause worked as intended while FACEIT's anti-cheat was running. That is a single report about a single anti-cheat: nothing is known about Vanguard, EAC or BattlEye, and it does not mean any anti-cheat accepts CFUC or PawnIO.
 
 **Recommendations**
 
@@ -221,7 +233,7 @@ src/takeover.rs     other fan / RGB software: detect, stop, restore
 src/anticheat.rs    detects running anti-cheat software so the engine can step aside
 src/autostart.rs    Task Scheduler entry;  src/shell.rs  tray icon, show / quit requests
 src/config.rs       settings file (%APPDATA%\CFUC\config.json)
-src/hw/             PawnIO bridge, Super I/O, graphics cards (NVML, ADLX), CPU, HID, Aura, SMBus
+src/hw/             PawnIO bridge, Super I/O (Nuvoton, ITE), graphics cards (NVML, ADLX), CPU, HID, Aura, Mystic Light, SMBus
 src/ui/             theme, widgets, pages (Dashboard, Cooling, Lighting, Devices, Settings, About)
 assets/pawnio/      signed PawnIO modules (LpcIO, AMDFamily17, SmbusPIIX4) and their provenance
 assets/logo/        the logo (SVG, PNG, ICO, raw icon pixels);  tools/make-logo.ps1 regenerates it
@@ -232,6 +244,10 @@ vendor/webbrowser/  stand-in for the webbrowser crate
 ## Contributing
 
 Bug reports, hardware reports, documentation fixes and code are all welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). The most useful thing you can do right now is **tell us what works on your hardware** (use *About -> Copy system info*). Security problems: see [SECURITY.md](SECURITY.md).
+
+### Contributors
+
+- **Anonymous contributor** tested CFUC 0.1.1 on an AMD AM4 platform with a Radeon RX 5700 XT. They confirmed that the Radeon fan control works (a fixed speed, then back to automatic), that the anti-cheat pause worked while FACEIT's anti-cheat was running, and they reported the ITE fan chip and the MSI card lighting that led to the ITE support and the experimental Mystic Light option in 0.1.2. Thank you.
 
 ## License and credits
 

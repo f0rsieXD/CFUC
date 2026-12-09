@@ -8,6 +8,7 @@
 //! 0x4E/0x4F) for configuration and through a small I/O window for the
 //! hardware monitor itself.
 
+use super::ite87;
 use super::pawnio::{PawnIo, MODULE_LPCIO};
 use super::win::{GlobalMutex, MUTEX_ISA};
 use std::thread::sleep;
@@ -24,12 +25,12 @@ const NUVOTON_VENDOR_ID: u16 = 0x5CA3;
 pub const MAX_FANS: usize = 7;
 
 /// One configuration port pair, backed by its own PawnIO module instance.
-struct LpcPort {
+pub(super) struct LpcPort {
     io: PawnIo,
     register_port: u16,
 }
 
-type Io<T> = Result<T, u32>;
+pub(super) type Io<T> = Result<T, u32>;
 
 impl LpcPort {
     fn open(slot: u8) -> Result<Self, String> {
@@ -39,11 +40,11 @@ impl LpcPort {
         Ok(Self { io, register_port: if slot == 0 { 0x2E } else { 0x4E } })
     }
 
-    fn outb(&self, port: u16, value: u8) -> Io<()> {
+    pub(super) fn outb(&self, port: u16, value: u8) -> Io<()> {
         self.io.call0("ioctl_pio_outb", &[port as u64, value as u64])
     }
 
-    fn inb(&self, port: u16) -> Io<u8> {
+    pub(super) fn inb(&self, port: u16) -> Io<u8> {
         self.io.call1("ioctl_pio_inb", &[port as u64]).map(|v| v as u8)
     }
 
@@ -149,9 +150,42 @@ fn valid_runtime_base(address: u16) -> bool {
     address >= 0x100 && address & 0xF007 == 0
 }
 
+/// What the engine needs from the chip that owns the motherboard's fan
+/// headers, whichever make it is.
+pub trait FanChip {
+    /// Chip name, as recorded in the crash-recovery journal.
+    fn chip(&self) -> &str;
+    fn fan_count(&self) -> usize;
+    /// Name of the chip pin behind fan `index`, for the header's label.
+    fn pin_name(&self, index: usize) -> &'static str;
+    /// Whether fan `index` may be written to at all. Some chips have fans that
+    /// can only be read, and untested chips stay read-only until the user
+    /// switches on the experimental option.
+    fn controllable(&self, _index: usize) -> bool {
+        true
+    }
+    /// Switches the experimental option on or off for this chip.
+    fn allow_experimental(&mut self, _allow: bool) {}
+    /// Reads every fan, output and temperature. `None` when the bus was busy
+    /// or the chip did not answer sanely; nothing should be acted on then.
+    fn update(&mut self) -> Option<SioReadings>;
+    /// Takes manual control of a header and applies `duty` (0..=100 %).
+    fn set_duty(&mut self, index: usize, duty: f32) -> bool;
+    fn is_controlled(&self, index: usize) -> bool;
+    /// Hands a header back to the motherboard's own fan logic.
+    fn restore(&mut self, index: usize) -> bool;
+    /// Headers currently under manual control, with the firmware settings to
+    /// put back: (index, control mode, PWM command).
+    fn saved_state(&self) -> Vec<(usize, u8, u8)>;
+    /// Writes firmware settings recorded by an earlier session that ended
+    /// without handing the header back (crash, forced close).
+    fn force_restore(&mut self, index: usize, mode: u8, command: Option<u8>) -> bool;
+    fn restore_all(&mut self);
+}
+
 pub struct Detection {
     pub chips: Vec<ChipInfo>,
-    pub driver: Option<Nct67xx>,
+    pub driver: Option<Box<dyn FanChip>>,
     pub error: Option<String>,
 }
 
@@ -172,7 +206,11 @@ pub fn detect() -> Detection {
                 return out;
             }
         };
-        match probe_nuvoton(port) {
+        let probe = match probe_nuvoton(port) {
+            Ok(Probe::Nothing(port)) => probe_ite(port),
+            other => other,
+        };
+        match probe {
             Ok(Probe::Driver(info, drv)) => {
                 out.chips.push(info);
                 if out.driver.is_none() {
@@ -180,11 +218,7 @@ pub fn detect() -> Detection {
                 }
             }
             Ok(Probe::Info(info)) => out.chips.push(info),
-            Ok(Probe::Nothing(port)) => {
-                if let Ok(Some(info)) = probe_ite(&port) {
-                    out.chips.push(info);
-                }
-            }
+            Ok(Probe::Nothing(_)) => {}
             Err(e) => out.error = Some(format!("Super I/O probe failed (error {e})")),
         }
     }
@@ -192,7 +226,7 @@ pub fn detect() -> Detection {
 }
 
 enum Probe {
-    Driver(ChipInfo, Nct67xx),
+    Driver(ChipInfo, Box<dyn FanChip>),
     Info(ChipInfo),
     Nothing(LpcPort),
 }
@@ -249,10 +283,10 @@ fn probe_nuvoton(port: LpcPort) -> Io<Probe> {
         return Ok(Probe::Info(info));
     }
     info.supported = true;
-    Ok(Probe::Driver(info, drv))
+    Ok(Probe::Driver(info, Box::new(drv)))
 }
 
-fn probe_ite(port: &LpcPort) -> Io<Option<ChipInfo>> {
+fn probe_ite(port: LpcPort) -> Io<Probe> {
     // On 0x4E a chip that is already in configuration mode must be left
     // alone, entering it again confuses the IT8792E.
     let mut id = if port.register_port == 0x4E { port.cfg_read_word(CHIP_ID_REGISTER)? } else { 0xFFFF };
@@ -261,17 +295,54 @@ fn probe_ite(port: &LpcPort) -> Io<Option<ChipInfo>> {
         id = port.cfg_read_word(CHIP_ID_REGISTER)?;
     }
     if id == 0 || id == 0xFFFF {
-        return Ok(None);
+        return Ok(Probe::Nothing(port));
     }
+    let Some(spec) = ite87::spec(id) else {
+        port.ite_exit()?;
+        return Ok(Probe::Info(unknown_chip(id, port.register_port)));
+    };
+
+    let mut info = ChipInfo {
+        name: spec.name.to_string(),
+        id,
+        port: port.register_port,
+        base: None,
+        supported: false,
+        verified: false,
+        note: String::new(),
+    };
+    // The environment controller's I/O window has to be declared to PawnIO
+    // before it can be touched, as for the Nuvoton chips.
+    let _ = port.find_bars();
+    port.cfg_write(DEVICE_SELECT_REGISTER, ite87::ENVIRONMENT_CONTROLLER_LDN)?;
+    let address = port.cfg_read_word(BASE_ADDRESS_REGISTER)?;
+    sleep(Duration::from_millis(1));
+    let verify = port.cfg_read_word(BASE_ADDRESS_REGISTER)?;
     port.ite_exit()?;
-    Ok(Some(unknown_chip(id, port.register_port)))
+
+    if address != verify || !valid_runtime_base(address) {
+        info.note = format!("hardware monitor address 0x{address:04X} is not valid");
+        return Ok(Probe::Info(info));
+    }
+    info.base = Some(address);
+
+    let drv = ite87::Ite87xx::new(ite87::PortBus::new(port, address), spec);
+    if !drv.vendor_ok() {
+        info.note = "hardware monitor did not answer with the ITE vendor id".into();
+        return Ok(Probe::Info(info));
+    }
+    if !spec.control_by_default {
+        info.note = "fan speeds are read; fan control is experimental and off (Settings > Experimental hardware support)".into();
+    }
+    info.supported = true;
+    Ok(Probe::Driver(info, Box::new(drv)))
 }
 
 /// Describes a chip that answered but that we have no driver for. ITE
 /// parts identify themselves with ids like 0x8689 or 0x8883.
 fn unknown_chip(id: u16, port: u16) -> ChipInfo {
     let (name, note) = match id >> 8 {
-        0x86 | 0x87 => (format!("ITE IT{id:04X}"), "a fan controller, but ITE chips are not supported yet"),
+        0x86 | 0x87 => (format!("ITE IT{id:04X}"), "a fan controller, but this ITE model is not supported yet"),
         0x85 | 0x88 | 0x89 => (format!("ITE IT{id:04X}"), "an embedded controller (extra sensors); it does not drive the fan headers"),
         _ => (format!("Unidentified chip 0x{id:04X}"), "not supported"),
     };
@@ -381,8 +452,9 @@ const PUBLISHED_TEMPS: [(Src, &str, &str); 9] = [
 pub struct SioReadings {
     /// `None` = no tachometer signal at all, `Some(0)` = stopped.
     pub rpm: [Option<u32>; MAX_FANS],
-    /// Output currently applied to the header, 0..=100 %.
-    pub duty: [f32; MAX_FANS],
+    /// Output currently applied to the header, 0..=100 %. `None` when the chip
+    /// does not let it be read (ITE chips in their automatic mode).
+    pub duty: [Option<f32>; MAX_FANS],
     /// Raw control mode register (0 = manual).
     pub mode: [u8; MAX_FANS],
     /// (key, label, degrees C)
@@ -484,7 +556,7 @@ impl Nct67xx {
             } else {
                 None
             };
-            r.duty[i] = self.read(self.pwm_out_reg(i))? as f32 / 2.55;
+            r.duty[i] = Some(self.read(self.pwm_out_reg(i))? as f32 / 2.55);
             r.mode[i] = self.read(FAN_CONTROL_MODE_REG[i])?;
         }
 
@@ -608,6 +680,39 @@ impl Nct67xx {
                 sleep(Duration::from_millis(20));
             }
         }
+    }
+}
+
+impl FanChip for Nct67xx {
+    fn chip(&self) -> &str {
+        self.chip
+    }
+    fn fan_count(&self) -> usize {
+        Nct67xx::fan_count(self)
+    }
+    fn pin_name(&self, index: usize) -> &'static str {
+        FAN_PIN_NAMES.get(index).copied().unwrap_or("FAN")
+    }
+    fn update(&mut self) -> Option<SioReadings> {
+        Nct67xx::update(self)
+    }
+    fn set_duty(&mut self, index: usize, duty: f32) -> bool {
+        Nct67xx::set_duty(self, index, duty)
+    }
+    fn is_controlled(&self, index: usize) -> bool {
+        Nct67xx::is_controlled(self, index)
+    }
+    fn restore(&mut self, index: usize) -> bool {
+        Nct67xx::restore(self, index)
+    }
+    fn saved_state(&self) -> Vec<(usize, u8, u8)> {
+        Nct67xx::saved_state(self)
+    }
+    fn force_restore(&mut self, index: usize, mode: u8, command: Option<u8>) -> bool {
+        Nct67xx::force_restore(self, index, mode, command)
+    }
+    fn restore_all(&mut self) {
+        Nct67xx::restore_all(self)
     }
 }
 
