@@ -162,6 +162,70 @@ impl Default for FanConfig {
     }
 }
 
+/// How one fan is driven, without anything that says what the fan is (its
+/// name, category and calibration stay with the fan). This is what a custom
+/// profile remembers.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FanSetting {
+    pub mode: FanMode,
+    pub fixed: f32,
+    pub curve: Curve,
+    pub allow_stop: bool,
+}
+
+impl Default for FanSetting {
+    fn default() -> Self {
+        FanSetting::of(&FanConfig::default())
+    }
+}
+
+impl FanSetting {
+    pub fn of(f: &FanConfig) -> Self {
+        Self { mode: f.mode, fixed: f.fixed, curve: f.curve.clone(), allow_stop: f.allow_stop }
+    }
+
+    pub fn apply_to(&self, f: &mut FanConfig) {
+        f.mode = self.mode;
+        f.fixed = self.fixed;
+        f.curve = self.curve.clone();
+        f.allow_stop = self.allow_stop;
+    }
+
+    fn matches(&self, f: &FanConfig) -> bool {
+        *self == FanSetting::of(f)
+    }
+}
+
+pub const MAX_PROFILES: usize = 24;
+pub const MAX_PROFILE_NAME: usize = 32;
+
+/// A named set of fan settings the user saved and can bring back with one click.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomProfile {
+    pub name: String,
+    /// Fan id (as in [`Config::fans`]) to how that fan was driven.
+    pub fans: BTreeMap<String, FanSetting>,
+}
+
+impl CustomProfile {
+    /// The profile is what the fans are doing right now: every fan it covers
+    /// that exists on this machine is set exactly as saved.
+    pub fn is_active(&self, cfg: &Config) -> bool {
+        let mut covered = 0;
+        for (id, setting) in &self.fans {
+            if let Some(f) = cfg.fans.get(id) {
+                if !setting.matches(f) {
+                    return false;
+                }
+                covered += 1;
+            }
+        }
+        covered > 0
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Effect {
     Static,
@@ -314,6 +378,13 @@ pub struct General {
     /// Experimental: drive the lighting of a supported MSI Mystic Light
     /// motherboard (one colour for all lit zones). Off unless the user switches it on.
     pub experimental_mystic_light: bool,
+    /// Experimental: drive the lighting of a supported MSI graphics card (one
+    /// colour). Off unless the user switches it on.
+    pub experimental_mystic_gpu: bool,
+    /// Before CFUC closes (or steps aside for an anti-cheat), set up the fan
+    /// chip's own curve for the motherboard fans CFUC drives, so they keep
+    /// following temperature while CFUC is not running. Off by default.
+    pub keep_curves_on_exit: bool,
 }
 
 impl Default for General {
@@ -326,6 +397,8 @@ impl Default for General {
             anticheat_watch: Vec::new(),
             experimental_ite_control: false,
             experimental_mystic_light: false,
+            experimental_mystic_gpu: false,
+            keep_curves_on_exit: false,
         }
     }
 }
@@ -352,6 +425,26 @@ pub struct Config {
     pub takeover: Takeover,
     /// The first-run setup has been completed or dismissed.
     pub onboarded: bool,
+    /// Fan setups the user saved under a name (Cooling, Profiles).
+    pub profiles: Vec<CustomProfile>,
+}
+
+/// Pulls a hand-edited duty and curve back into range.
+fn sanitize_drive(fixed: &mut f32, curve: &mut Curve) {
+    *fixed = if fixed.is_finite() { fixed.clamp(0.0, 100.0) } else { 60.0 };
+    curve.points.retain(|p| p[0].is_finite() && p[1].is_finite());
+    for p in &mut curve.points {
+        p[0] = p[0].clamp(0.0, 110.0);
+        p[1] = p[1].clamp(0.0, 100.0);
+    }
+    if curve.points.is_empty() {
+        curve.points = Curve::default().points;
+    }
+    curve.points.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    curve.hysteresis = if curve.hysteresis.is_finite() { curve.hysteresis.clamp(0.0, 20.0) } else { 3.0 };
+    curve.smoothing_s = if curve.smoothing_s.is_finite() { curve.smoothing_s.clamp(0.0, 60.0) } else { 4.0 };
+    curve.step_up = if curve.step_up.is_finite() { curve.step_up.clamp(0.0, 100.0) } else { 15.0 };
+    curve.step_down = if curve.step_down.is_finite() { curve.step_down.clamp(0.0, 100.0) } else { 5.0 };
 }
 
 pub fn config_dir() -> PathBuf {
@@ -418,22 +511,67 @@ impl Config {
         }
         l.zones.values_mut().for_each(|z| z.leds = z.leds.min(120));
         for f in self.fans.values_mut() {
-            f.fixed = if f.fixed.is_finite() { f.fixed.clamp(0.0, 100.0) } else { 60.0 };
-            f.curve.points.retain(|p| p[0].is_finite() && p[1].is_finite());
-            for p in &mut f.curve.points {
-                p[0] = p[0].clamp(0.0, 110.0);
-                p[1] = p[1].clamp(0.0, 100.0);
-            }
-            if f.curve.points.is_empty() {
-                f.curve.points = Curve::default().points;
-            }
-            f.curve.points.sort_by(|a, b| a[0].total_cmp(&b[0]));
-            let c = &mut f.curve;
-            c.hysteresis = if c.hysteresis.is_finite() { c.hysteresis.clamp(0.0, 20.0) } else { 3.0 };
-            c.smoothing_s = if c.smoothing_s.is_finite() { c.smoothing_s.clamp(0.0, 60.0) } else { 4.0 };
-            c.step_up = if c.step_up.is_finite() { c.step_up.clamp(0.0, 100.0) } else { 15.0 };
-            c.step_down = if c.step_down.is_finite() { c.step_down.clamp(0.0, 100.0) } else { 5.0 };
+            sanitize_drive(&mut f.fixed, &mut f.curve);
         }
+        for p in &mut self.profiles {
+            p.name = p.name.trim().chars().take(MAX_PROFILE_NAME).collect();
+            for s in p.fans.values_mut() {
+                sanitize_drive(&mut s.fixed, &mut s.curve);
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        self.profiles.retain(|p| !p.name.is_empty() && seen.insert(p.name.to_lowercase()));
+        self.profiles.truncate(MAX_PROFILES);
+    }
+
+    /// Why `name` cannot be used for a profile, if it cannot. `except` is the
+    /// profile being renamed, which may keep its own name.
+    pub fn profile_name_problem(&self, name: &str, except: Option<usize>) -> Option<&'static str> {
+        let name = name.trim();
+        if name.is_empty() {
+            Some("Give the profile a name")
+        } else if name.chars().count() > MAX_PROFILE_NAME {
+            Some("That name is too long")
+        } else if self.profiles.iter().enumerate().any(|(i, p)| Some(i) != except && p.name.eq_ignore_ascii_case(name)) {
+            Some("A profile with that name already exists")
+        } else {
+            None
+        }
+    }
+
+    /// Everything the fans are doing right now, under `name`.
+    pub fn capture_profile(&self, name: &str) -> CustomProfile {
+        CustomProfile {
+            name: name.trim().to_string(),
+            fans: self.fans.iter().map(|(id, f)| (id.clone(), FanSetting::of(f))).collect(),
+        }
+    }
+
+    /// Stores a new profile. Returns its position.
+    pub fn add_profile(&mut self, mut profile: CustomProfile) -> Result<usize, &'static str> {
+        profile.name = profile.name.trim().to_string();
+        if let Some(problem) = self.profile_name_problem(&profile.name, None) {
+            return Err(problem);
+        }
+        if self.profiles.len() >= MAX_PROFILES {
+            return Err("There is room for 24 profiles; delete one first");
+        }
+        self.profiles.push(profile);
+        Ok(self.profiles.len() - 1)
+    }
+
+    /// Sets every fan the profile covers (and that exists on this machine) as
+    /// saved. Returns how many fans were set. Fans the profile does not know are left alone.
+    pub fn apply_profile(&mut self, index: usize) -> usize {
+        let Some(profile) = self.profiles.get(index).cloned() else { return 0 };
+        let mut n = 0;
+        for (id, setting) in &profile.fans {
+            if let Some(f) = self.fans.get_mut(id) {
+                setting.apply_to(f);
+                n += 1;
+            }
+        }
+        n
     }
 
     /// Writes the file through a temporary so a crash mid-write cannot
@@ -445,5 +583,127 @@ impl Config {
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, serde_json::to_string_pretty(self).map_err(std::io::Error::other)?)?;
         std::fs::rename(&tmp, &path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fan(mode: FanMode, fixed: f32) -> FanConfig {
+        FanConfig { name: "fan".into(), mode, fixed, ..FanConfig::default() }
+    }
+
+    fn config() -> Config {
+        let mut c = Config::default();
+        c.fans.insert("mb:1".into(), fan(FanMode::Curve, 60.0));
+        c.fans.insert("mb:2".into(), fan(FanMode::Fixed, 35.0));
+        c
+    }
+
+    #[test]
+    fn a_profile_brings_back_exactly_what_was_saved() {
+        let mut c = config();
+        let saved = c.capture_profile("  Quiet  ");
+        assert_eq!(saved.name, "Quiet");
+        c.add_profile(saved).unwrap();
+        assert!(c.profiles[0].is_active(&c));
+
+        // The user changes a fan: the profile is no longer what is running.
+        c.fans.get_mut("mb:1").unwrap().mode = FanMode::Fixed;
+        c.fans.get_mut("mb:2").unwrap().curve.points[0][1] = 77.0;
+        assert!(!c.profiles[0].is_active(&c));
+
+        assert_eq!(c.apply_profile(0), 2);
+        assert_eq!(c.fans["mb:1"].mode, FanMode::Curve);
+        assert_eq!(c.fans["mb:2"].curve, Curve::default());
+        assert!(c.profiles[0].is_active(&c));
+    }
+
+    #[test]
+    fn a_profile_does_not_touch_what_a_fan_is() {
+        let mut c = config();
+        c.add_profile(c.capture_profile("A")).unwrap();
+        let f = c.fans.get_mut("mb:1").unwrap();
+        f.name = "Rear exhaust".into();
+        f.category = Category::Case;
+        f.seen = true;
+        f.mode = FanMode::Auto;
+        c.apply_profile(0);
+        let f = &c.fans["mb:1"];
+        assert_eq!((f.name.as_str(), f.category, f.seen), ("Rear exhaust", Category::Case, true));
+        assert_eq!(f.mode, FanMode::Curve);
+    }
+
+    #[test]
+    fn fans_missing_from_this_machine_or_from_the_profile_are_left_alone() {
+        let mut c = config();
+        let mut p = c.capture_profile("Other PC");
+        p.fans.insert("gpu9:0".into(), FanSetting::default()); // a card this PC does not have
+        p.fans.remove("mb:2");
+        c.add_profile(p).unwrap();
+        c.fans.get_mut("mb:2").unwrap().fixed = 99.0;
+        assert_eq!(c.apply_profile(0), 1, "only the one fan that exists here and is covered");
+        assert_eq!(c.fans["mb:2"].fixed, 99.0);
+        assert_eq!(c.apply_profile(5), 0, "no such profile");
+
+        let empty = CustomProfile { name: "Nothing here".into(), fans: BTreeMap::new() };
+        assert!(!empty.is_active(&c), "a profile that covers no fan here is never 'active'");
+    }
+
+    #[test]
+    fn names_are_checked() {
+        let mut c = config();
+        c.add_profile(c.capture_profile("Silent night")).unwrap();
+        assert_eq!(c.profile_name_problem("   ", None), Some("Give the profile a name"));
+        assert_eq!(c.profile_name_problem(&"x".repeat(MAX_PROFILE_NAME + 1), None), Some("That name is too long"));
+        assert!(c.profile_name_problem(&"x".repeat(MAX_PROFILE_NAME), None).is_none());
+        assert_eq!(c.profile_name_problem("SILENT NIGHT", None), Some("A profile with that name already exists"));
+        assert!(c.profile_name_problem("SILENT NIGHT", Some(0)).is_none(), "a profile may keep its own name");
+        assert!(c.add_profile(c.capture_profile("silent night")).is_err());
+    }
+
+    #[test]
+    fn there_is_a_limit() {
+        let mut c = config();
+        for i in 0..MAX_PROFILES {
+            c.add_profile(c.capture_profile(&format!("p{i}"))).unwrap();
+        }
+        assert!(c.add_profile(c.capture_profile("one too many")).is_err());
+        assert_eq!(c.profiles.len(), MAX_PROFILES);
+    }
+
+    #[test]
+    fn a_hand_edited_file_is_pulled_back_into_range() {
+        let mut c = config();
+        let mut bad = c.capture_profile("ok");
+        let s = bad.fans.get_mut("mb:1").unwrap();
+        s.fixed = f32::NAN;
+        s.curve.points = vec![[200.0, 500.0], [f32::NAN, 3.0], [20.0, -4.0]];
+        s.curve.hysteresis = 99.0;
+        c.profiles.push(bad);
+        c.profiles.push(CustomProfile { name: "   ".into(), fans: BTreeMap::new() });
+        c.profiles.push(CustomProfile { name: "OK".into(), fans: BTreeMap::new() }); // duplicate of "ok"
+        c.profiles.push(CustomProfile { name: "n".repeat(200), fans: BTreeMap::new() });
+        c.sanitize();
+        assert_eq!(c.profiles.len(), 2, "blank and duplicate names are dropped");
+        assert_eq!(c.profiles[1].name.chars().count(), MAX_PROFILE_NAME);
+        let s = &c.profiles[0].fans["mb:1"];
+        assert_eq!(s.fixed, 60.0);
+        assert_eq!(s.curve.points, vec![[20.0, 0.0], [110.0, 100.0]]);
+        assert_eq!(s.curve.hysteresis, 20.0);
+    }
+
+    #[test]
+    fn profiles_survive_a_save_and_an_old_file_still_loads() {
+        let mut c = config();
+        c.add_profile(c.capture_profile("Keep me")).unwrap();
+        let text = serde_json::to_string(&c).unwrap();
+        let back: Config = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.profiles, c.profiles);
+
+        // A configuration written before profiles existed.
+        let old: Config = serde_json::from_str(r#"{"onboarded": true, "fans": {}}"#).unwrap();
+        assert!(old.profiles.is_empty() && old.onboarded);
     }
 }

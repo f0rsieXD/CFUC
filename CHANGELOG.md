@@ -2,6 +2,33 @@
 
 All notable changes to CFUC are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.1.3] - 2026-12-09
+
+Your fan curves can outlive CFUC, the Cooling tab gets custom profiles, and the experimental Mystic Light option now also covers MSI graphics cards (NVIDIA). The first two were checked on real hardware (below); the lighting was checked at the register level only.
+
+### Added
+- **Keep my fan curves running after CFUC closes** (off by default; *Cooling* tab and *Settings -> Fan curves after CFUC closes*). On a Nuvoton NCT6798D / NCT6799D, when CFUC quits or steps aside for an anti-cheat it writes a four-point copy of every curve or fixed speed it is running into the fan chip's own curve engine (SmartFan IV) and hands the fan to it, so the fan keeps following the temperature while CFUC is not running: close CFUC before a game with anti-cheat and keep your fan setup. The next start takes the BIOS's own points back first (a record of every register changed, with its original value, is kept in `kept-curves.json` meanwhile); a register that no longer holds what CFUC wrote (after a restart, for example) is left alone.
+  - Motherboard fans only. A graphics card's fans cannot be handled this way and go back to the card. The chip follows one temperature input, so a fan that follows the CPU and the graphics card follows the CPU alone, and a fan that follows only the graphics card is not kept. Curves with more than four points are simplified (the points that bend the line least go first). Fans on *Automatic* are not touched.
+  - While CFUC is closed its own protections cannot run, so the chip's critical temperature is set to 10 degrees under the processor's limit (full speed above it) and the fan's minimum speed is kept.
+  - The chip's processor temperature read about 8 degrees below CFUC's on the test board. CFUC measures the difference when it closes and moves the curve (and the critical temperature) down by it, never by more than 10 degrees and never upwards.
+  - **Checked on one board** (ASUS ROG STRIX B650E-E, NCT6799D): with CFUC closed, the fan's output followed the temperature along the written curve and matched CFUC's own output at the same temperature; starting CFUC again restored the BIOS curve (every register of all seven headers identical before and after); the anti-cheat pause kept the curve while CFUC stayed open and handed it back on resume. Not tried: other chips, long heavy load, power loss while a curve is kept, a real anti-cheat.
+  - Not done on diagnostic runs or after an emergency stop (a crash handler): everything goes straight back to the BIOS.
+  - If you uninstall CFUC while a curve is kept, the curve stays in the chip until the PC restarts (or CFUC runs once more): restart afterwards.
+- **Custom profiles** (*Cooling -> Profiles*). Save how every fan is set up (mode, fixed speed, curve, may-stop) under a name, start from what the fans do now or from Silent / Balanced / Performance, apply a profile with one click, overwrite it with the current settings, delete it (two clicks). Up to 24 profiles, names up to 32 characters. A profile never changes a fan's name, category or measurements, and fans the profile does not know (another PC) are left alone. The Cooling page shows which profile is in use.
+- **MSI graphics-card lighting for NVIDIA cards** (the third switch in *Settings -> Experimental hardware support*, off by default): one static colour on MSI GeForce cards of the GTX 10 / 16 and RTX 20 / 30 generations that are on OpenRGB's list of working cards (68 models), through the I2C bus NVIDIA's NvAPI exposes. CFUC checks the card's PCI and MSI subsystem ids, reads the lighting chip's state twice and refuses anything that does not look right, never saves anything to the card's memory, and writes the card's own effect, colours, speed and brightness back when you switch it off, pause or quit. The 47 RTX 40 / 50 models on the list use a different controller and are recognised but refused.
+  - **Checked at the register level on one RTX 3080 SUPRIM X**: red, green and blue were written and read back, and the card's own lighting came back exactly after every run that touched the card; in one of three diagnostic runs CFUC refused to open the card because a read looked wrong, which is what it is meant to do. Nobody has looked at the LEDs, and **it is not confirmed that they show the colour**: on the test PC something other than CFUC kept changing the card's effect register (the "static" setting did not stay) and its brightness register, also with Armoury Crate's lighting service stopped. Armoury Crate / Aura Sync, MSI Center and Afterburner share that bus, so CFUC retries reads and writes, and you should close those programs first.
+  - **Radeon cards (MSI or any other make, including the RX 5700 XT) are not covered**: they need AMD's I2C interface, which CFUC does not implement.
+- `cfuc-diag smartfan [seconds]` prints each motherboard fan header's own curve (control mode, temperature input and its reading, four points, critical point, timings), read-only. `cfuc-diag gpulight [write]` lists MSI cards and shows what CFUC would do; with `write` it tries a colour and puts the card back.
+
+### Changed
+- The anti-cheat pause message says which fans stayed on the chip's curve when *Keep my fan curves* is on.
+- The documentation now says that quitting CFUC leaves motherboard fans on the chip's copy of your curve when that option is on.
+
+### Known limitations
+- Keeping curves works on Nuvoton NCT6798D / NCT6799D only, and has been run on one board.
+- The chip's own curve follows one temperature input and has four points, so a kept curve is a simplified, slightly offset version of the one CFUC runs.
+- MSI graphics-card lighting is unconfirmed on the LEDs themselves (see above), and does not cover Radeon cards or RTX 40 / 50 cards.
+
 ## [0.1.2] - 2026-12-09
 
 Fan control for the modern ITE fan-chip family, and an experimental option for MSI Mystic Light motherboard lighting. Both are **unverified on real hardware**; the README says exactly what that means.

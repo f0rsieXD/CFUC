@@ -19,6 +19,8 @@
 | --- | --- |
 | **Fans** | Per fan: *Automatic* (BIOS or graphics card), *Fixed speed* or *Curve*. A draggable curve editor, several temperature sensors per fan (the hottest wins), hysteresis, smoothing and speed-up / slow-down limits. |
 | **Curve optimizer** | Silent / Balanced / Performance, for one fan or all of them. It uses each fan's *measured* speed range so airflow rises evenly, and reaches full speed a safe margin below the CPU's or GPU's limit. |
+| **Profiles** | *Cooling -> Profiles*: save how every fan is set up (mode, fixed speed, curve) under a name, start a new profile from "what the fans do now" or from Silent / Balanced / Performance, and bring any of them back with one click. Up to 24 profiles. |
+| **Curves that outlive CFUC** | Optional (*Cooling* tab or *Settings*): when CFUC quits, or steps aside for an anti-cheat, the motherboard's fan chip is given a four-point copy of each curve and keeps following the temperature by itself, so you can close CFUC before a game and keep your fan setup. Motherboard fans on Nuvoton NCT6798D / NCT6799D only, off by default. See [Keeping your curves after CFUC closes](#keeping-your-curves-after-cfuc-closes). |
 | **Fan detection** | A 45-second sweep runs every motherboard fan from 100 % to 20 % to find which headers have a fan and how each one responds. |
 | **Categories** | Fans are sorted into CPU cooler, AIO pump, radiator, graphics card, front, rear, top, bottom and case. CFUC guesses from the hardware; **Identify** spins one fan up so you can place the rest. |
 | **Lighting** | Static, gradient, wave, breathing, color cycle, comet and temperature-driven effects, with editable palettes, brightness, speed and per-zone LED counts. |
@@ -34,7 +36,7 @@
 ## Download and install
 
 1. Open the [**Releases**](https://github.com/f0rsieXD/CFUC/releases) page and download **`CFUC-Setup-<version>.exe`**. (There is also a `portable.zip` with the program and no installer.)
-2. *Optional but recommended:* check the download. In PowerShell run `Get-FileHash .\CFUC-Setup-0.1.2.exe -Algorithm SHA256` and compare the result with `SHA256SUMS.txt` on the release page.
+2. *Optional but recommended:* check the download. In PowerShell run `Get-FileHash .\CFUC-Setup-0.1.3.exe -Algorithm SHA256` and compare the result with `SHA256SUMS.txt` on the release page.
 3. Run the installer. **Windows SmartScreen may say "unknown publisher"**: CFUC is not code-signed yet (see [the note on antivirus warnings](#antivirus-and-smartscreen-warnings)). Choose *More info -> Run anyway*.
 4. For motherboard fans and the CPU temperature CFUC needs the free **[PawnIO](https://pawnio.eu) driver**. It is separate software and is not bundled. The last page of the installer offers to install it for you with `winget`; you can also run `winget install namazso.PawnIO` yourself.
 5. Start CFUC. On first start the Dashboard walks you through three steps:
@@ -65,7 +67,8 @@ To uninstall, use *Settings -> Apps -> Computer Fan Universal Controller*. The u
 | **AMD Ryzen** CPU temperature (family 17h and newer) | Supported, **verified** on a Ryzen 9 7900X |
 | Intel CPU temperature | Not supported |
 | **ASUS Aura** USB motherboard controller (onboard LEDs, 12 V RGB and ARGB headers) | Supported. Implemented from OpenRGB's published protocol; the controller accepts the commands on the author's board. Reports from other boards are very welcome. |
-| **MSI Mystic Light** motherboard lighting (USB) | Experimental and **off by default** (*Settings -> Experimental hardware support*). One colour on every lit zone, for boards on OpenRGB's list of working boards. **Never run on a real board.** See [Experimental options](#experimental-options-off-by-default). MSI graphics-card lighting is not covered. |
+| **MSI Mystic Light** motherboard lighting (USB) | Experimental and **off by default** (*Settings -> Experimental hardware support*). One colour on every lit zone, for boards on OpenRGB's list of working boards. **Never run on a real board.** See [Experimental options](#experimental-options-off-by-default). Graphics cards have their own switch (next row). |
+| **MSI graphics-card lighting** (NVIDIA, older MSI controller) | Experimental and **off by default**. One colour, for the 68 MSI GeForce models on OpenRGB's list of working cards (GTX 10 and 16, RTX 20 and RTX 30 generations). **Register-level check done on one RTX 3080 SUPRIM X**: CFUC wrote red, green and blue, read each colour back, and put the card's own lighting back exactly every time it touched the card; the LEDs themselves were not looked at, and other software on that PC kept changing some of the card's registers by itself (the effect register often did not stay on "static"), so it is **not confirmed** that the LEDs actually show the colour. RTX 40 / 50 cards use a different controller and MSI Radeon cards need a different interface: neither is driven. |
 | Kingston FURY DDR5 RGB memory | A driver is included but has **never run on real modules** (the author's memory is the non-RGB kit). Marked experimental. |
 | USB fan hubs, AIO controllers, keyboards, mice, other RGB devices | Listed by the scan, no drivers yet |
 
@@ -73,10 +76,22 @@ The Devices page shows exactly what CFUC found on your PC and why something is n
 
 ## Experimental options (off by default)
 
-Two switches in *Settings -> Experimental hardware support* decide whether CFUC may **write** to hardware nobody has tested yet. Reading is never affected.
+Three switches in *Settings -> Experimental hardware support* decide whether CFUC may **write** to hardware nobody has tested yet. Reading is never affected.
 
 - **Allow fan control on untested ITE chips.** Without it, a board with one of the modern ITE chips listed above shows its fan speeds and temperatures and nothing more. With it, CFUC can set those fans like any other. Fans are handed back to the BIOS the moment you switch it off, when CFUC quits and (through the crash record) when it next starts after a crash. If a fan behaves oddly, switch it off and please report the chip and what happened.
 - **Control MSI Mystic Light motherboard lighting.** CFUC looks for an MSI lighting controller on OpenRGB's list of working boards, reads its configuration, and continues only if that has one of the three known sizes and plausible content. It then shows one colour on every zone that is lit (zones switched off in MSI's software stay off; per-LED effects, Corsair headers and the graphics card are not touched). It never asks the controller to store anything in its flash memory, sends at most a few updates a second, and writes the board's original settings back when you switch it off, turn lighting control off or quit. MSI's lighting controllers have a history of misbehaving with third-party software, and this has **never run on a real board**: use it at your own risk and close MSI Center / Dragon Center first. `cfuc-diag mystic` shows what CFUC would do without writing anything.
+- **Control MSI graphics card lighting (NVIDIA).** For the 68 MSI GeForce models of the GTX 10 / 16 and RTX 20 / 30 generations that are on OpenRGB's list of working cards (CFUC checks the card's PCI id and MSI subsystem id and never writes to any other device or address). It reaches the card's lighting chip over the I2C bus that NVIDIA's own driver library (NvAPI) exposes, reads the chip's state twice and only continues if both reads agree and look like a valid state. It shows one static colour (no per-LED effects), never saves anything to the card's memory, and writes the card's own effect, colours, speed and brightness back when you switch it off, when an anti-cheat pauses CFUC and when you quit. Armoury Crate / Aura Sync, MSI Center and Afterburner share that bus and overwrite each other's settings: close them first (on the author's PC, Armoury Crate's lighting service changed the card's registers on its own while CFUC was only reading). **Checked at the register level on one RTX 3080 SUPRIM X** (colours read back, the card's own state restored exactly each time; CFUC refuses to touch the card when a read looks wrong, which happened in one of three test runs); nobody has looked at the LEDs, and on that PC something other than CFUC kept changing the card's effect register, so whether the LEDs show the colour is not confirmed. The 47 RTX 40 / 50 models on the list use another controller and are recognised but refused; the MSI Radeon models on the list (and any Radeon, including the RX 5700 XT) would need AMD's I2C interface, which CFUC does not implement. `cfuc-diag gpulight` lists the cards and shows what CFUC would do; `cfuc-diag gpulight write` tries red, green and blue and puts the card back.
+
+## Keeping your curves after CFUC closes
+
+CFUC's curves are software: they only run while CFUC runs. To use a game with an anti-cheat you should close CFUC (see [Anti-cheat compatibility](#anti-cheat-compatibility)), and your fans would then go back to the BIOS curve. The option **Keep my fan curves running after CFUC closes** (*Cooling* tab, or *Settings -> Fan curves after CFUC closes*; off by default) changes that for motherboard fans.
+
+- **How.** A Nuvoton NCT6798D or NCT6799D can run a four-point temperature curve by itself (the same mechanism the BIOS uses). When CFUC quits, or steps aside for an anti-cheat, it reduces each curve or fixed speed it is running to four points, writes them into the chip, and hands the fan to the chip. The chip then follows the temperature with nothing running on your PC. The next time CFUC starts it first writes the BIOS's own points back, and only then takes over; if the PC was restarted in between, the BIOS has already put its own curve back.
+- **Limits.** Motherboard fans only: a graphics card's fans cannot be handled this way and go back to the card's own control. The chip follows **one** temperature input, so a fan that follows the CPU and the graphics card follows the CPU alone, and a fan that follows only the graphics card is not kept. A curve with more than four points is simplified. Fans left on *Automatic* are not touched.
+- **Uninstalling.** The kept curve stays in the chip until the PC restarts or CFUC runs again. If you uninstall CFUC with the option on, restart the PC afterwards (or start CFUC once and switch the option off before you remove it).
+- **Safety while CFUC is closed.** CFUC's own protections (full speed near the CPU's thermal limit, full speed when a sensor stops answering) cannot run, so CFUC sets the chip's critical temperature to 10 degrees under the processor's limit (full speed above it) and keeps the fan's minimum speed. Keep your motherboard's own temperature protections enabled.
+- **A temperature offset.** The chip reads the processor's temperature from its own input, which read about 8 degrees below CFUC's figure on the author's board. CFUC measures the difference when it closes and moves the curve down by that much (never more than 10 degrees, never upwards), so the chip reacts at about the temperature CFUC's curve would have. The difference is not exactly constant (about 7 degrees at idle and 10 under a light load here), so expect the kept curve to be a few degrees off.
+- **Checked on one board** (ASUS ROG STRIX B650E-E, NCT6799D): with CFUC closed the fan's output followed the temperature along the written curve, starting CFUC again returned the BIOS curve exactly (all seven headers compared register by register before and after), and the anti-cheat pause kept and handed back the curve. Not tried: other chips, heavy load for long periods, a power loss while the curve is kept, and any real anti-cheat. `cfuc-diag smartfan [seconds]` prints what each header's own curve is set to (read-only), which is what to attach to a report.
 
 Both are built from other projects' published protocol notes (see [NOTICE.md](NOTICE.md)) and tested only against simulated hardware.
 
@@ -132,7 +147,7 @@ CFUC writes to hardware registers, so it is built to fail safe:
 - CPU cooler and pump fans can never be stopped and have a minimum speed.
 - If a temperature sensor a curve depends on stops answering, that fan goes to full speed.
 - Near the CPU's thermal limit every controlled motherboard fan goes to full speed; likewise the graphics card's fans near its limit.
-- On exit, on *Quit* from the tray, on `CFUC.exe --quit` and after a crash, every fan is handed back to the BIOS or the graphics card.
+- On exit, on *Quit* from the tray, on `CFUC.exe --quit` and after a crash, every fan is handed back to the BIOS or the graphics card. (With the optional [curve keeping](#keeping-your-curves-after-cfuc-closes) switched on, motherboard fans are handed to the fan chip's own copy of your curve instead.)
 - If CFUC is force-closed (Task Manager) it cannot hand fans back at that moment: they keep their last speed. CFUC keeps a small record of what it changed and restores the original settings first thing on its next start. Restarting the PC also resets them.
 
 **Disclaimer.** CFUC comes with **no warranty** (GPL-3.0, sections 15 and 16). Wrong settings or unsupported hardware can cause overheating or hardware damage. Use it at your own risk, keep your motherboard's own temperature protections enabled, and do not rely on CFUC as the only protection of your PC. See [NOTICE.md](NOTICE.md).
@@ -147,7 +162,7 @@ CFUC writes to hardware registers, so it is built to fail safe:
 **What CFUC does**
 
 - It watches (once a second, by program and service name only, all locally) for Riot Vanguard (`vgc`; VALORANT and League of Legends), Easy Anti-Cheat, BattlEye, FACEIT's anti-cheat and EA's anti-cheat service. You can add any other program name in *Settings -> Anti-cheat compatibility*.
-- When one is running, CFUC **hands every fan back** to the BIOS or the graphics card, **closes every connection it has to the PawnIO driver** and stops reading or writing hardware. Only the graphics card's temperature and fan speed are still read, through the graphics driver's own library (NVIDIA's NVML or AMD's ADLX), which is read-only.
+- When one is running, CFUC **hands every fan back** to the BIOS or the graphics card (motherboard fans stay on the chip's copy of your curve if you switched on [curve keeping](#keeping-your-curves-after-cfuc-closes)), **closes every connection it has to the PawnIO driver** and stops reading or writing hardware. Only the graphics card's temperature and fan speed are still read, through the graphics driver's own library (NVIDIA's NVML or AMD's ADLX), which is read-only.
 - About 10 seconds after the anti-cheat is gone it takes control again. If CFUC itself starts while an anti-cheat is already running, it starts paused and never opens the driver.
 - You can pause by hand at any time (*Pause now* in Settings, or *Pause / resume for gaming* in the tray menu). Pausing is on by default and can be switched off.
 - CFUC never touches game processes or memory, and it does not inject anything into any program.
@@ -166,7 +181,7 @@ CFUC writes to hardware registers, so it is built to fail safe:
 
 **Recommendations**
 
-1. **Quit CFUC (tray icon, *Quit*) before you start a game with anti-cheat**, above all kernel anti-cheats and anti-cheats that constantly check your running programs, and start it again afterwards. Quitting hands your fans back to the BIOS. If you do keep CFUC running, press *Pause now* first.
+1. **Quit CFUC (tray icon, *Quit*) before you start a game with anti-cheat**, above all kernel anti-cheats and anti-cheats that constantly check your running programs, and start it again afterwards. Quitting hands your fans back to the BIOS, or, if you switched on [curve keeping](#keeping-your-curves-after-cfuc-closes), leaves your motherboard fans on the fan chip's copy of your curve while CFUC is closed. If you do keep CFUC running, press *Pause now* first.
 2. If you play such games, leave **Start with Windows off**, so that CFUC is not already running when your anti-cheat starts, which can happen at boot.
 3. Keep PawnIO at 2.1.0 or newer.
 4. Follow your game's own rules: if a game or tournament forbids third-party hardware-control software, quit CFUC (and uninstall PawnIO if the rules require it).
@@ -194,6 +209,8 @@ CFUC.exe --enable-autostart / --disable-autostart
 ```
 cfuc-diag scan                     full hardware report (read-only)
 cfuc-diag gpu                      graphics cards only, NVIDIA and AMD (read-only)
+cfuc-diag smartfan [seconds]       the curve each motherboard fan header runs by itself (read-only)
+cfuc-diag gpulight [write]         MSI graphics-card lighting: list cards, read, and with `write` try a colour
 cfuc-diag watch [seconds]          raw readings once a second
 cfuc-diag engine [seconds]         run the engine without controlling anything
 cfuc-diag fan <id> <duty> [secs]   hold one fan at a duty, then hand it back
@@ -233,7 +250,7 @@ src/takeover.rs     other fan / RGB software: detect, stop, restore
 src/anticheat.rs    detects running anti-cheat software so the engine can step aside
 src/autostart.rs    Task Scheduler entry;  src/shell.rs  tray icon, show / quit requests
 src/config.rs       settings file (%APPDATA%\CFUC\config.json)
-src/hw/             PawnIO bridge, Super I/O (Nuvoton, ITE), graphics cards (NVML, ADLX), CPU, HID, Aura, Mystic Light, SMBus
+src/hw/             PawnIO bridge, Super I/O (Nuvoton, ITE) and the Nuvoton chip's own curve (smartfan), graphics cards (NVML, ADLX), CPU, HID, Aura, Mystic Light (board and NVIDIA card), NvAPI I2C, SMBus
 src/ui/             theme, widgets, pages (Dashboard, Cooling, Lighting, Devices, Settings, About)
 assets/pawnio/      signed PawnIO modules (LpcIO, AMDFamily17, SmbusPIIX4) and their provenance
 assets/logo/        the logo (SVG, PNG, ICO, raw icon pixels);  tools/make-logo.ps1 regenerates it
@@ -247,7 +264,7 @@ Bug reports, hardware reports, documentation fixes and code are all welcome: see
 
 ### Contributors
 
-- **Anonymous contributor** tested CFUC 0.1.1 on an AMD AM4 platform with a Radeon RX 5700 XT. They confirmed that the Radeon fan control works (a fixed speed, then back to automatic), that the anti-cheat pause worked while FACEIT's anti-cheat was running, and they reported the ITE fan chip and the MSI card lighting that led to the ITE support and the experimental Mystic Light option in 0.1.2. Thank you.
+- **Anonymous contributor** tested CFUC 0.1.1 on an AMD AM4 platform with a Radeon RX 5700 XT. They confirmed that the Radeon fan control works (a fixed speed, then back to automatic), that the anti-cheat pause worked while FACEIT's anti-cheat was running, and they reported the ITE fan chip and the MSI card lighting that led to the ITE support and the experimental Mystic Light option in 0.1.2, and to the graphics-card lighting in 0.1.3. Thank you.
 
 ## License and credits
 

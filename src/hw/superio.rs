@@ -10,6 +10,7 @@
 
 use super::ite87;
 use super::pawnio::{PawnIo, MODULE_LPCIO};
+use super::smartfan;
 use super::win::{GlobalMutex, MUTEX_ISA};
 use std::thread::sleep;
 use std::time::Duration;
@@ -181,6 +182,25 @@ pub trait FanChip {
     /// without handing the header back (crash, forced close).
     fn force_restore(&mut self, index: usize, mode: u8, command: Option<u8>) -> bool;
     fn restore_all(&mut self);
+    /// The fan logic the chip itself runs for fan `index` (SmartFan IV on
+    /// Nuvoton chips). `None` for chips where CFUC cannot read it.
+    fn read_native(&mut self, _index: usize) -> Option<smartfan::Native> {
+        None
+    }
+    /// Whether the chip can run a fan curve of its own that CFUC can set up
+    /// before it closes (see [`smartfan`]).
+    fn supports_native_curves(&self) -> bool {
+        false
+    }
+    /// Programs the chip's own curve for fan `index`, which must be under CFUC's
+    /// control. Returns what was changed, so it can be taken back.
+    fn keep_curve(&mut self, _index: usize, _plan: &smartfan::Plan) -> Result<Vec<smartfan::RegChange>, String> {
+        Err("this fan chip has no curve of its own that CFUC can set".into())
+    }
+    /// Takes back what [`FanChip::keep_curve`] changed. False if a write failed.
+    fn undo_kept(&mut self, _changes: &[smartfan::RegChange]) -> bool {
+        true
+    }
 }
 
 pub struct Detection {
@@ -392,6 +412,25 @@ enum Src {
     PchChip = 19,
     PchCpu = 20,
     PchMch = 21,
+}
+
+/// Name of a temperature source id as the chip numbers them, for diagnostics.
+pub fn source_name(id: u8) -> String {
+    match id {
+        1 => "SYSTIN".into(),
+        2 => "CPUTIN".into(),
+        3..=7 => format!("AUXTIN{}", id - 3),
+        8 => "SMBUSMASTER0 (CPU, board reading)".into(),
+        9 => "SMBUSMASTER1".into(),
+        10 => "T-Sensor".into(),
+        16 => "PECI0".into(),
+        17 => "PECI1".into(),
+        18 => "PCH_CHIP_CPU_MAX".into(),
+        19 => "PCH_CHIP".into(),
+        20 => "PCH_CPU".into(),
+        21 => "PCH_MCH".into(),
+        other => format!("source {other}"),
+    }
 }
 
 struct TempSlot {
@@ -681,6 +720,60 @@ impl Nct67xx {
             }
         }
     }
+
+    /// What the chip's own fan logic is set to for fan `index`.
+    pub fn read_native(&mut self, index: usize) -> Option<smartfan::Native> {
+        if index >= self.fan_count() {
+            return None;
+        }
+        let _guard = self.isa.lock(50)?;
+        if !self.ensure_unlocked().ok()? {
+            return None;
+        }
+        smartfan::read_fan(self, FAN_CONTROL_MODE_REG[index] - smartfan::off::MODE)
+    }
+
+    /// The chips whose fan-curve registers have been read back and found
+    /// plausible on real hardware (see NOTICE.md for where the layout comes from).
+    pub fn supports_native_curves(&self) -> bool {
+        self.has_full_temp_map()
+    }
+
+    /// Writes the chip's own four-point curve for a header that CFUC is
+    /// driving, and hands the header to it. From then on the chip follows the
+    /// curve by itself, with or without CFUC.
+    pub fn keep_curve(&mut self, index: usize, plan: &smartfan::Plan) -> Result<Vec<smartfan::RegChange>, String> {
+        if !self.supports_native_curves() || index >= self.fan_count() {
+            return Err("this fan chip is not supported".into());
+        }
+        let Some((original_mode, command)) = self.saved.get(index).copied().flatten() else {
+            return Err("the header is not under CFUC's control".into());
+        };
+        let Some(_guard) = self.isa.lock(250) else { return Err("the fan chip is busy".into()) };
+        if !self.ensure_unlocked().unwrap_or(false) {
+            return Err("the fan chip did not answer".into());
+        }
+        let base = FAN_CONTROL_MODE_REG[index] - smartfan::off::MODE;
+        let changes = smartfan::program(self, base, original_mode, plan)?;
+        // The header now runs the curve: handing it back must not undo that.
+        let mode = self.read(FAN_CONTROL_MODE_REG[index]).unwrap_or(original_mode);
+        self.saved[index] = Some((mode, command));
+        Ok(changes)
+    }
+
+    pub fn undo_kept(&mut self, changes: &[smartfan::RegChange]) -> bool {
+        let Some(_guard) = self.isa.lock(250) else { return false };
+        self.ensure_unlocked().unwrap_or(false) && smartfan::undo(self, changes)
+    }
+}
+
+impl smartfan::Regs for Nct67xx {
+    fn get(&mut self, address: u16) -> Option<u8> {
+        self.read(address).ok()
+    }
+    fn set(&mut self, address: u16, value: u8) -> bool {
+        self.write(address, value).is_ok()
+    }
 }
 
 impl FanChip for Nct67xx {
@@ -713,6 +806,18 @@ impl FanChip for Nct67xx {
     }
     fn restore_all(&mut self) {
         Nct67xx::restore_all(self)
+    }
+    fn read_native(&mut self, index: usize) -> Option<smartfan::Native> {
+        Nct67xx::read_native(self, index)
+    }
+    fn supports_native_curves(&self) -> bool {
+        Nct67xx::supports_native_curves(self)
+    }
+    fn keep_curve(&mut self, index: usize, plan: &smartfan::Plan) -> Result<Vec<smartfan::RegChange>, String> {
+        Nct67xx::keep_curve(self, index, plan)
+    }
+    fn undo_kept(&mut self, changes: &[smartfan::RegChange]) -> bool {
+        Nct67xx::undo_kept(self, changes)
     }
 }
 

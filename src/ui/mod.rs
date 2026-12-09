@@ -41,8 +41,30 @@ const HISTORY: usize = 120;
 
 pub const WINDOW_SIZE: [f32; 2] = [1180.0, 780.0];
 
+/// The two tabs of the Cooling page.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CoolingTab {
+    Fans,
+    Profiles,
+}
+
+/// What a new custom profile starts from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ProfileBase {
+    /// Whatever the fans are doing right now.
+    Current,
+    /// One of the built-in optimized setups.
+    Preset(Profile),
+}
+
 pub struct UiState {
     pub page: Page,
+    pub cooling_tab: CoolingTab,
+    /// Name typed into the "create a profile" box.
+    pub profile_name: String,
+    pub profile_base: ProfileBase,
+    /// Profile whose Delete button has been clicked once.
+    pub confirm_delete: Option<usize>,
     pub selected_fan: Option<String>,
     history: HashMap<String, VecDeque<f32>>,
     last_tick: u64,
@@ -64,6 +86,10 @@ impl UiState {
     fn new(logo: egui::TextureHandle) -> Self {
         let s = Self {
             page: Page::Dashboard,
+            cooling_tab: CoolingTab::Fans,
+            profile_name: String::new(),
+            profile_base: ProfileBase::Current,
+            confirm_delete: None,
             selected_fan: None,
             history: HashMap::new(),
             last_tick: 0,
@@ -182,6 +208,10 @@ impl App {
                 "about" => Page::About,
                 _ => Page::Dashboard,
             };
+        }
+        #[cfg(debug_assertions)]
+        if std::env::var("CFUC_COOLING_TAB").is_ok_and(|t| t == "profiles") {
+            state.cooling_tab = CoolingTab::Profiles;
         }
         Self { shared, state, dirty_since: None, has_tray, tooltip_tick: 0 }
     }

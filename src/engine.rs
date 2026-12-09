@@ -9,7 +9,7 @@ use crate::curve::{self, Shaper, Thermal};
 use crate::anticheat;
 use crate::hw::pawnio::{self, PawnIo};
 use crate::hw::gpu::{GpuDesc, GpuReadings, Gpus};
-use crate::hw::{amdcpu, hid, superio, sysinfo};
+use crate::hw::{amdcpu, hid, smartfan, superio, sysinfo};
 use crate::takeover::{self, Conflict, Kind};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -74,6 +74,8 @@ pub struct SystemSummary {
     /// Installed PawnIO version, when it can be read.
     pub pawnio_version: Option<String>,
     pub chips: Vec<superio::ChipInfo>,
+    /// The fan chip can run a curve of its own that survives CFUC closing.
+    pub native_curves: bool,
     /// Every graphics card found, whoever made it (discrete cards first).
     pub gpus: Vec<GpuDesc>,
     pub hid: Vec<hid::HidInfo>,
@@ -165,6 +167,9 @@ pub struct Shared {
     engine_done: AtomicBool,
     /// False for diagnostic runs that must not touch the saved settings.
     persist: bool,
+    /// Set when the stop was an emergency (a panic): everything goes back to
+    /// the BIOS and nothing is left running on the fan chip's own curve.
+    emergency: AtomicBool,
 }
 
 impl Shared {
@@ -216,6 +221,7 @@ impl Shared {
     /// For the panic hook: ask the engine to stop and give it a moment to
     /// restore the fans, without joining (the panicking thread may be it).
     pub fn emergency_stop(&self) {
+        self.emergency.store(true, Ordering::SeqCst);
         self.quit.store(true, Ordering::SeqCst);
         self.send(Cmd::Wake);
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -241,6 +247,7 @@ pub fn start(config: Config, persist: bool) -> Arc<Shared> {
         threads: Mutex::new(Vec::new()),
         engine_done: AtomicBool::new(false),
         persist,
+        emergency: AtomicBool::new(false),
     });
     let s = shared.clone();
     let handle = std::thread::Builder::new()
@@ -291,6 +298,29 @@ struct Journal {
 
 fn journal_path() -> std::path::PathBuf {
     crate::config::config_dir().join("fan-restore.json")
+}
+
+/// What CFUC left programmed in the fan chip's own curve logic when it closed
+/// (the setting "keep fan curves after CFUC closes"): every register it
+/// changed, with what the firmware had there. The next start takes it back
+/// before it drives anything, so the firmware's curve is never lost.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct KeptCurves {
+    chip: String,
+    changes: Vec<smartfan::RegChange>,
+}
+
+fn kept_path() -> std::path::PathBuf {
+    crate::config::config_dir().join("kept-curves.json")
+}
+
+fn write_kept(kept: &KeptCurves) -> bool {
+    let path = kept_path();
+    let tmp = path.with_extension("json.tmp");
+    std::fs::create_dir_all(crate::config::config_dir()).is_ok()
+        && serde_json::to_string(kept).is_ok_and(|text| std::fs::write(&tmp, text).is_ok())
+        && std::fs::rename(&tmp, &path).is_ok()
 }
 
 struct FanRt {
@@ -540,7 +570,10 @@ impl Engine {
             self.tick();
         }
         // Hand the fans back before the vendor services come up again, and
-        // clear the crash record once that has demonstrably worked.
+        // clear the crash record once that has demonstrably worked. With the
+        // "keep curves" setting on, the motherboard fans first get the chip's
+        // own copy of their curve, which keeps running after this.
+        self.keep_curves();
         if let Some(sio) = self.sio.as_mut() {
             sio.restore_all();
         }
@@ -667,6 +700,7 @@ impl Engine {
                 summary.notes.push(e);
             }
             self.sio = det.driver;
+            summary.native_curves = self.sio.as_ref().is_some_and(|s| s.supports_native_curves());
             self.experimental = false; // a new chip object starts with the switch off
             self.apply_experimental();
             if self.sio.is_none() {
@@ -747,6 +781,96 @@ impl Engine {
             self.say("Restored fan settings left over from a session that ended abruptly");
         }
         self.journal = Journal::default();
+        // Curves the last session left in the fan chip go back to the
+        // firmware's own before CFUC records "the firmware's settings".
+        self.take_back_kept_curves();
+    }
+
+    /// Sets up the fan chip's own curve for every motherboard fan CFUC drives
+    /// with a curve or a fixed speed, when the user switched that on. Returns
+    /// how many fans were set up. Fans that follow only a graphics card, fans
+    /// left on Auto, and every graphics card fan are not touched here: they go
+    /// back to the firmware as before.
+    fn keep_curves(&mut self) -> usize {
+        // Diagnostic runs (which keep no settings) and emergency stops leave
+        // nothing behind: everything goes straight back to the firmware.
+        if !self.shared.persist || self.shared.emergency.load(Ordering::SeqCst) {
+            return 0;
+        }
+        let (on, fans) = {
+            let cfg = self.shared.config.read().unwrap_or_else(|e| e.into_inner());
+            (cfg.general.keep_curves_on_exit, cfg.fans.clone())
+        };
+        let cpu_limit = self.system.cpu_limit;
+        let cpu_temp = self.cpu.as_ref().and_then(|c| c.temperature());
+        let Some(sio) = self.sio.as_mut().filter(|s| on && s.supports_native_curves()) else { return 0 };
+        // What the firmware has set for each header: the temperature input it
+        // follows is reused so CFUC does not have to guess which one is the CPU.
+        let natives: Vec<Option<smartfan::Native>> = (0..sio.fan_count()).map(|i| sio.read_native(i)).collect();
+        let all_sources: Vec<u8> = natives.iter().flatten().map(|n| n.source_id()).collect();
+        let mut chip_temps: [Option<i8>; 32] = [None; 32];
+        for n in natives.iter().flatten() {
+            chip_temps[n.source_id() as usize] = n.source_temp;
+        }
+        let mut kept = KeptCurves { chip: sio.chip().to_string(), changes: Vec::new() };
+        let mut n = 0;
+        for f in &self.fans {
+            let Origin::Motherboard(i) = f.origin else { continue };
+            let (Some(fc), Some(Some(native))) = (fans.get(&f.id), natives.get(i)) else { continue };
+            if !sio.is_controlled(i) || native.source_id() > smartfan::SOURCE_MASK {
+                continue;
+            }
+            let may_stop = fc.allow_stop && !fc.category.never_stop();
+            let floor = if may_stop { 0.0 } else { fc.category.safety_floor().max(1.0) };
+            let input = smartfan::FanInput {
+                mode: fc.mode,
+                fixed: fc.fixed,
+                curve: &fc.curve.points,
+                sources: &fc.curve.sources,
+                floor,
+            };
+            let machine = smartfan::Machine {
+                own_source: native.source_id(),
+                all_sources: &all_sources,
+                cpu_limit,
+                cpu_temp,
+                chip_temps: &chip_temps,
+            };
+            let Some(plan) = smartfan::make_plan(&input, &machine) else { continue };
+            // A failed attempt has already been undone by the chip driver, so
+            // that header simply goes back to the firmware like the others.
+            if let Ok(changes) = sio.keep_curve(i, &plan) {
+                kept.changes.extend(changes);
+                n += 1;
+                // On record right away, one header at a time.
+                let _ = write_kept(&kept);
+            }
+        }
+        if kept.changes.is_empty() {
+            let _ = std::fs::remove_file(kept_path());
+        }
+        n
+    }
+
+    /// Gives the firmware's own curve back for every register the last
+    /// session set. A register that no longer holds what CFUC wrote (the
+    /// firmware re-initialised it after a restart) is left alone.
+    fn take_back_kept_curves(&mut self) {
+        let path = kept_path();
+        let Ok(text) = std::fs::read_to_string(&path) else { return };
+        let Ok(kept) = serde_json::from_str::<KeptCurves>(&text) else {
+            let _ = std::fs::remove_file(&path);
+            return;
+        };
+        let Some(sio) = self.sio.as_mut() else { return }; // chip not reachable now: try again next time
+        if sio.chip() != kept.chip {
+            let _ = std::fs::remove_file(&path); // a different board: the record means nothing here
+            return;
+        }
+        if sio.undo_kept(&kept.changes) {
+            let _ = std::fs::remove_file(&path);
+            self.say("The fan curves CFUC left in the fan chip were handed back to the BIOS");
+        }
     }
 
     /// Creates a configuration entry (name, category, sensible curve) for
@@ -1056,6 +1180,7 @@ impl Engine {
     /// anti-cheat's way. (PawnIO is a Plug and Play driver, so Windows keeps it
     /// loaded; `sc stop` is refused with error 1052.)
     fn enter_pause(&mut self, reason: String) {
+        let kept = self.keep_curves();
         if let Some(sio) = self.sio.as_mut() {
             sio.restore_all();
         }
@@ -1078,7 +1203,14 @@ impl Engine {
         self.held.clear();
         self.shared.hw_paused.store(true, Ordering::SeqCst);
 
-        self.say(format!("Paused ({reason}). Your fans are back under BIOS control."));
+        self.say(match kept {
+            0 => format!("Paused ({reason}). Your fans are back under BIOS control."),
+            n => format!(
+                "Paused ({reason}). {n} motherboard fan{} keep{} following the curve inside the fan chip; the rest are back under BIOS control.",
+                if n == 1 { "" } else { "s" },
+                if n == 1 { "s" } else { "" }
+            ),
+        });
         self.pause = Some(reason);
         self.tick_paused();
     }

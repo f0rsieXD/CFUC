@@ -5,9 +5,12 @@
 
 use super::theme::*;
 use super::widgets::{self, *};
-use super::{Page, UiState};
+use super::{CoolingTab, Page, ProfileBase, UiState};
 use crate::autostart;
-use crate::config::{builtin_palettes, Category, Config, Effect, FanMode, Palette, Profile, ZoneConfig};
+use crate::config::{
+    builtin_palettes, Category, Config, CustomProfile, Effect, FanMode, Palette, Profile, ZoneConfig, MAX_PROFILES,
+    MAX_PROFILE_NAME,
+};
 use crate::curve::{self, Thermal};
 use crate::engine::{self, Cmd, FanState, Origin, Shared, Snapshot, TempKind, TempState};
 use crate::hw::gpu::Vendor;
@@ -421,6 +424,26 @@ pub fn cooling(ui: &mut Ui, st: &mut UiState, cfg: &mut Config, snap: &Snapshot,
         return;
     }
     ui.horizontal(|ui| {
+        segmented(ui, &mut st.cooling_tab, &[(CoolingTab::Fans, "Fans"), (CoolingTab::Profiles, "Profiles")]);
+        if !cfg.profiles.is_empty() {
+            let active = cfg.profiles.iter().find(|p| p.is_active(cfg)).map(|p| p.name.clone());
+            if let Some(name) = active {
+                ui.add_space(8.0);
+                ui.label(small_dim(format!("Profile in use: {name}")));
+            }
+        }
+    });
+    ui.add_space(6.0);
+    if st.cooling_tab == CoolingTab::Profiles {
+        profiles_tab(ui, st, cfg, snap);
+        return;
+    }
+    if snap.system.native_curves {
+        let hint = keep_curves_hint(cfg, snap);
+        toggle_row(ui, &mut cfg.general.keep_curves_on_exit, "Keep my fan curves running after CFUC closes", &hint);
+        ui.add_space(4.0);
+    }
+    ui.horizontal(|ui| {
         ui.label(dim("Optimize every fan:"));
         for profile in Profile::ALL {
             let hint = match profile {
@@ -517,6 +540,210 @@ pub fn cooling(ui: &mut Ui, st: &mut UiState, cfg: &mut Config, snap: &Snapshot,
                 }
             }
         });
+    });
+}
+
+/// The motherboard fans the fan chip would keep running after CFUC closes:
+/// those on a curve or a fixed speed that follow the processor or a board sensor.
+fn keepable_fans(cfg: &Config, snap: &Snapshot) -> (usize, usize) {
+    let mut keepable = 0;
+    let mut total = 0;
+    for f in &snap.fans {
+        if !matches!(f.origin, engine::Origin::Motherboard(_)) || f.rpm.is_none() {
+            continue; // a header with nothing plugged in does not count
+        }
+        total += 1;
+        if let Some(fc) = cfg.fans.get(&f.id) {
+            if fc.mode == FanMode::Fixed || (fc.mode == FanMode::Curve && crate::hw::smartfan::can_follow(&fc.curve.sources)) {
+                keepable += 1;
+            }
+        }
+    }
+    (keepable, total)
+}
+
+fn keep_curves_hint(cfg: &Config, snap: &Snapshot) -> String {
+    let (keepable, total) = keepable_fans(cfg, snap);
+    let now = match total {
+        0 => "No motherboard fan is plugged in.".to_string(),
+        _ => format!("Right now this covers {keepable} of your {total} motherboard fans."),
+    };
+    format!(
+        "Before it quits (or steps aside for an anti-cheat), CFUC writes a four-point copy of each curve into the fan chip, which then keeps following the temperature by itself. Motherboard fans only; graphics card fans go back to the card's own control. While CFUC is closed nothing watches for overheating or lost sensors. The next time CFUC starts it gives the BIOS curve back first. {now}"
+    )
+}
+
+enum ProfileAction {
+    Apply(usize),
+    Update(usize),
+    Delete(usize),
+    ConfirmDelete(usize),
+    KeepIt,
+}
+
+/// "3 on curves · 1 fixed speed · 2 left to the BIOS or card"
+fn profile_summary(cfg: &Config, p: &CustomProfile) -> String {
+    let (mut curves, mut fixed, mut auto) = (0, 0, 0);
+    for (id, s) in &p.fans {
+        if !cfg.fans.contains_key(id) {
+            continue;
+        }
+        match s.mode {
+            FanMode::Curve => curves += 1,
+            FanMode::Fixed => fixed += 1,
+            FanMode::Auto => auto += 1,
+        }
+    }
+    let mut parts = Vec::new();
+    if curves > 0 {
+        parts.push(format!("{curves} on curves"));
+    }
+    if fixed > 0 {
+        parts.push(format!("{fixed} at a fixed speed"));
+    }
+    if auto > 0 {
+        parts.push(format!("{auto} left to the BIOS or card"));
+    }
+    if parts.is_empty() {
+        "covers none of the fans in this PC".to_string()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+/// The Profiles tab of the Cooling page: save the fans' setup under a name and
+/// bring it back later.
+fn profiles_tab(ui: &mut Ui, st: &mut UiState, cfg: &mut Config, snap: &Snapshot) {
+    scroll(ui, |ui| {
+        card(ui, |ui| {
+            card_title(
+                ui,
+                None,
+                "Create a profile",
+                Some("Saves how every fan is set up (its mode, fixed speed and curve) under a name, so one click brings it back. Tune your fans on the Fans tab, then save them here, or start from one of the built-in setups."),
+            );
+            ui.horizontal(|ui| {
+                ui.label(dim("Start from"));
+                segmented(
+                    ui,
+                    &mut st.profile_base,
+                    &[
+                        (ProfileBase::Current, "What the fans do now"),
+                        (ProfileBase::Preset(Profile::Silent), "Silent"),
+                        (ProfileBase::Preset(Profile::Balanced), "Balanced"),
+                        (ProfileBase::Preset(Profile::Performance), "Performance"),
+                    ],
+                );
+            });
+            ui.add_space(6.0);
+            let problem = cfg.profile_name_problem(&st.profile_name, None);
+            let full = cfg.profiles.len() >= MAX_PROFILES;
+            let mut create = false;
+            ui.horizontal(|ui| {
+                let edit = ui.add(
+                    egui::TextEdit::singleline(&mut st.profile_name)
+                        .hint_text("Profile name, for example Night or Gaming")
+                        .desired_width(300.0)
+                        .char_limit(MAX_PROFILE_NAME),
+                );
+                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let ok = problem.is_none() && !full;
+                let clicked = ui.add_enabled_ui(ok, |ui| primary_button(ui, "Create profile")).inner.clicked();
+                create = ok && (clicked || enter);
+            });
+            if full {
+                ui.label(small_dim("There is room for 24 profiles. Delete one to make space."));
+            } else if let (Some(problem), false) = (problem, st.profile_name.trim().is_empty()) {
+                ui.label(small_dim(problem));
+            }
+            if create {
+                let name = st.profile_name.trim().to_string();
+                let profile = match st.profile_base {
+                    ProfileBase::Current => cfg.capture_profile(&name),
+                    ProfileBase::Preset(p) => {
+                        let mut scratch = cfg.clone();
+                        engine::apply_recommended(&mut scratch, snap, p);
+                        scratch.capture_profile(&name)
+                    }
+                };
+                match cfg.add_profile(profile) {
+                    Ok(_) => {
+                        st.toast(format!("Profile \"{name}\" saved"));
+                        st.profile_name.clear();
+                    }
+                    Err(e) => st.toast(e),
+                }
+            }
+        });
+        ui.add_space(GAP - 8.0);
+
+        if cfg.profiles.is_empty() {
+            card(ui, |ui| {
+                ui.label(dim("No profiles yet. Create one above and it will show up here."));
+            });
+            return;
+        }
+
+        let mut action = None;
+        for (i, p) in cfg.profiles.iter().enumerate() {
+            let active = p.is_active(cfg);
+            card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(strong(&p.name, 15.0));
+                    if active {
+                        pill(ui, "In use", ACCENT);
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if st.confirm_delete == Some(i) {
+                            if danger_button(ui, "Click again to delete").clicked() {
+                                action = Some(ProfileAction::Delete(i));
+                            }
+                            if secondary_button(ui, "Keep it").clicked() {
+                                action = Some(ProfileAction::KeepIt);
+                            }
+                        } else {
+                            if secondary_button(ui, "Delete").clicked() {
+                                action = Some(ProfileAction::ConfirmDelete(i));
+                            }
+                            if secondary_button(ui, "Save current settings into it")
+                                .on_hover_text("Replaces what this profile remembers with how the fans are set up right now")
+                                .clicked()
+                            {
+                                action = Some(ProfileAction::Update(i));
+                            }
+                            if ui.add_enabled_ui(!active, |ui| primary_button(ui, "Apply")).inner.clicked() {
+                                action = Some(ProfileAction::Apply(i));
+                            }
+                        }
+                    });
+                });
+                ui.label(small_dim(profile_summary(cfg, p)));
+            });
+            ui.add_space(GAP - 8.0);
+        }
+
+        match action {
+            Some(ProfileAction::Apply(i)) => {
+                let n = cfg.apply_profile(i);
+                let name = cfg.profiles[i].name.clone();
+                st.toast(format!("\"{name}\" applied to {n} fan{}", if n == 1 { "" } else { "s" }));
+                st.confirm_delete = None;
+            }
+            Some(ProfileAction::Update(i)) => {
+                let name = cfg.profiles[i].name.clone();
+                cfg.profiles[i] = cfg.capture_profile(&name);
+                st.toast(format!("\"{name}\" now remembers the current fan settings"));
+                st.confirm_delete = None;
+            }
+            Some(ProfileAction::ConfirmDelete(i)) => st.confirm_delete = Some(i),
+            Some(ProfileAction::Delete(i)) => {
+                let removed = cfg.profiles.remove(i);
+                st.toast(format!("Profile \"{}\" deleted", removed.name));
+                st.confirm_delete = None;
+            }
+            Some(ProfileAction::KeepIt) => st.confirm_delete = None,
+            None => {}
+        }
     });
 }
 
@@ -1367,6 +1594,29 @@ pub fn settings(ui: &mut Ui, st: &mut UiState, cfg: &mut Config, snap: &Snapshot
         ui.add_space(GAP - 8.0);
 
         card(ui, |ui| {
+            card_title(ui, None, "Fan curves after CFUC closes", Some("Keep your curves working while CFUC is not running, for example while you play a game with anti-cheat."));
+            if snap.system.native_curves {
+                let hint = keep_curves_hint(cfg, snap);
+        toggle_row(ui, &mut cfg.general.keep_curves_on_exit, "Keep my fan curves running after CFUC closes", &hint);
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(small_dim(
+                        "How it works: your fan chip (a Nuvoton NCT6798D/NCT6799D) can follow a curve of its own, the same way the BIOS curve works. CFUC reduces each curve to the chip's four points, writes them when you quit and takes the BIOS values back the next time it starts. The chip reads the processor temperature from its own input, which read about 8 degrees below CFUC's figure on the board it was tried on, so CFUC moves the curve down by the difference it sees when it closes (never more than 10 degrees, never upwards). Nothing is written to the BIOS or to flash memory, and a restart of the PC brings the BIOS curve back on its own. This is new and has been tried on one board only, at idle and light load: watch your temperatures the first time.",
+                    ))
+                    .wrap(),
+                );
+            } else {
+                ui.add(
+                    egui::Label::new(small_dim(
+                        "Your fan chip cannot do this. It needs a Nuvoton NCT6798D or NCT6799D, which is the only chip whose own curve CFUC has read and checked so far.",
+                    ))
+                    .wrap(),
+                );
+            }
+        });
+        ui.add_space(GAP - 8.0);
+
+        card(ui, |ui| {
             card_title(
                 ui,
                 None,
@@ -1461,7 +1711,13 @@ pub fn settings(ui: &mut Ui, st: &mut UiState, cfg: &mut Config, snap: &Snapshot
                 ui,
                 &mut cfg.general.experimental_mystic_light,
                 "Control MSI Mystic Light motherboard lighting",
-                "For MSI boards whose lighting controller is on OpenRGB's list of working boards. CFUC reads the controller's settings first, refuses anything that does not look right, shows one colour on every zone that is lit (no per-LED effects), never writes to its flash memory and gives the board its own lighting back when you switch this off or quit. Close MSI Center / Dragon Center first. Nobody has tried this on a real board yet and MSI's controllers have misbehaved with third-party software before: switch it on at your own risk. Graphics-card lighting is not covered.",
+                "For MSI boards whose lighting controller is on OpenRGB's list of working boards. CFUC reads the controller's settings first, refuses anything that does not look right, shows one colour on every zone that is lit (no per-LED effects), never writes to its flash memory and gives the board its own lighting back when you switch this off or quit. Close MSI Center / Dragon Center first. Nobody has tried this on a real board yet and MSI's controllers have misbehaved with third-party software before: switch it on at your own risk. Graphics cards have their own switch below.",
+            );
+            toggle_row(
+                ui,
+                &mut cfg.general.experimental_mystic_gpu,
+                "Control MSI graphics card lighting (NVIDIA)",
+                "For MSI GeForce cards of the GTX 10 / 16 and RTX 20 / 30 generations that are on OpenRGB's list of working cards (checked by their PCI and MSI subsystem id; no other card or address is ever written to). CFUC reads the lighting chip first, refuses anything that does not look right, shows one static colour (no per-LED effects), never saves anything to the card's memory and puts the card's own lighting back when you switch this off, when an anti-cheat pauses CFUC and when you quit. It uses NVIDIA's NvAPI to reach the card's I2C bus. Close MSI Center, Afterburner, Armoury Crate / Aura Sync and any other lighting program first: they share the card's I2C bus and will overwrite each other. Only one card model has ever been tried, and only the card's registers were checked, not the LEDs by eye: on that PC something else kept changing the card's settings, so it is not confirmed that the LEDs show the colour. RTX 40 / 50 cards use a different controller and Radeon cards (MSI or any other make) need a different interface: neither is driven. Switch it on at your own risk.",
             );
         });
         ui.add_space(GAP - 8.0);

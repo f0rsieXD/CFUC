@@ -6,7 +6,7 @@
 
 use crate::config::ZoneConfig;
 use crate::engine::{RgbDevice, RgbZone, Shared};
-use crate::hw::{aura, hid, mystic, smbus, sysinfo};
+use crate::hw::{aura, hid, mystic, mystic_gpu, nvapi, smbus, sysinfo};
 use crate::rgb;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -23,6 +23,9 @@ pub fn start(shared: &Arc<Shared>) {
     shared.add_thread(h);
     let s = shared.clone();
     let h = std::thread::Builder::new().name("mystic".into()).spawn(move || mystic_thread(s)).expect("mystic thread");
+    shared.add_thread(h);
+    let s = shared.clone();
+    let h = std::thread::Builder::new().name("mystic-gpu".into()).spawn(move || mystic_gpu_thread(s)).expect("mystic gpu thread");
     shared.add_thread(h);
 }
 
@@ -447,14 +450,55 @@ fn open_mystic(shared: &Shared) -> Option<mystic::MysticLight> {
     }
 }
 
-/// Drives a supported MSI Mystic Light motherboard. Does nothing at all (not
-/// even listing the USB devices) until the user switches the experimental
-/// option on, and gives the controller back its own settings when it is
-/// switched off, when lighting control is turned off and when CFUC quits.
-fn mystic_thread(shared: Arc<Shared>) {
+/// A lighting controller that shows one colour for everything and can give the
+/// device its own settings back.
+trait OneColor {
+    fn set_color(&mut self, color: Rgb) -> bool;
+    fn restore(&mut self);
+}
+
+impl OneColor for mystic::MysticLight {
+    fn set_color(&mut self, color: Rgb) -> bool {
+        mystic::MysticLight::set_color(self, color)
+    }
+    fn restore(&mut self) {
+        let _ = mystic::MysticLight::restore(self);
+    }
+}
+
+impl OneColor for mystic_gpu::MysticGpu {
+    fn set_color(&mut self, color: Rgb) -> bool {
+        mystic_gpu::MysticGpu::set_color(self, color)
+    }
+    fn restore(&mut self) {
+        mystic_gpu::MysticGpu::restore(self)
+    }
+}
+
+/// What distinguishes one experimental one-colour device from another.
+struct OneColorSpec<D> {
+    id: &'static str,
+    zone: &'static str,
+    /// The experimental switch in the settings.
+    wanted: fn(&crate::config::Config) -> bool,
+    open: fn(&Shared) -> Option<D>,
+    /// Reports that the device stopped answering.
+    problem: fn(&Shared, String),
+    min_interval: Duration,
+    /// Let go of the device while an anti-cheat has CFUC paused.
+    stop_while_paused: bool,
+}
+
+/// Drives an experimental one-colour controller. Does nothing at all (not even
+/// looking for the device) until the user switches the experimental option on,
+/// and gives the device its own settings back when it is switched off, when
+/// lighting control is turned off and when CFUC quits. Colour changes go out
+/// at most every `min_interval`, so a controller whose firmware has trouble
+/// with third-party programs is never hammered.
+fn one_color_thread<D: OneColor>(shared: Arc<Shared>, spec: OneColorSpec<D>) {
     let epoch = Instant::now();
     let mut generation = shared.rgb_generation.load(Ordering::SeqCst);
-    let mut device: Option<mystic::MysticLight> = None;
+    let mut device: Option<D> = None;
     let mut shown = false;
     let mut retry_at = Instant::now();
     let mut sent: Option<(Rgb, Instant)> = None;
@@ -464,17 +508,29 @@ fn mystic_thread(shared: Arc<Shared>) {
         if shared.quit.load(Ordering::SeqCst) {
             break;
         }
-        let wanted = shared.config.read().unwrap_or_else(|e| e.into_inner()).general.experimental_mystic_light;
+        let wanted = (spec.wanted)(&shared.config.read().unwrap_or_else(|e| e.into_inner()));
         if !wanted {
             if device.is_some() || shown {
-                device = None; // gives the board its own settings back
-                unpublish(&shared, MYSTIC_ID);
+                device = None; // gives the device its own settings back
+                unpublish(&shared, spec.id);
                 shown = false;
                 sent = None;
             }
             generation = shared.rgb_generation.load(Ordering::SeqCst);
             retry_at = Instant::now();
             if !nap(&shared, Duration::from_millis(500), generation) {
+                break;
+            }
+            continue;
+        }
+        if spec.stop_while_paused && shared.hw_paused.load(Ordering::SeqCst) {
+            // An anti-cheat is running: hand the device back and stay away.
+            // The engine bumps the generation when it resumes.
+            device = None;
+            sent = None;
+            retry_at = Instant::now();
+            generation = shared.rgb_generation.load(Ordering::SeqCst);
+            if !nap(&shared, Duration::from_millis(250), generation) {
                 break;
             }
             continue;
@@ -488,7 +544,7 @@ fn mystic_thread(shared: Arc<Shared>) {
             retry_at = Instant::now();
         }
         if device.is_none() && Instant::now() >= retry_at {
-            device = open_mystic(&shared);
+            device = (spec.open)(&shared);
             shown = true;
             sent = None;
             retry_at = Instant::now() + Duration::from_secs(30);
@@ -501,7 +557,7 @@ fn mystic_thread(shared: Arc<Shared>) {
             {
                 let cfg = shared.config.read().unwrap_or_else(|e| e.into_inner());
                 let l = &cfg.lighting;
-                let zone_on = l.zones.get(MYSTIC_ZONE).map(|z| z.enabled).unwrap_or(true);
+                let zone_on = l.zones.get(spec.zone).map(|z| z.enabled).unwrap_or(true);
                 if l.enabled && zone_on {
                     rgb::render(l, epoch.elapsed().as_secs_f64(), 1, snapshot.temp(&l.temp_source), &mut frame);
                     color = frame.first().copied();
@@ -512,7 +568,7 @@ fn mystic_thread(shared: Arc<Shared>) {
             }
             match color {
                 Some(c) => {
-                    let due = sent.is_none_or(|(last, at)| last != c && at.elapsed() >= MYSTIC_MIN_INTERVAL);
+                    let due = sent.is_none_or(|(last, at)| last != c && at.elapsed() >= spec.min_interval);
                     if due {
                         if light.set_color(c) {
                             sent = Some((c, Instant::now()));
@@ -520,12 +576,12 @@ fn mystic_thread(shared: Arc<Shared>) {
                             device = None;
                             sent = None;
                             retry_at = Instant::now() + Duration::from_secs(10);
-                            mystic_problem(&shared, "the controller stopped accepting data".into());
+                            (spec.problem)(&shared, "the controller stopped accepting data".into());
                         }
                     }
                 }
                 None => {
-                    // Lighting control or this zone is off: the board shows its own settings again.
+                    // Lighting control or this zone is off: the device shows its own settings again.
                     if sent.take().is_some() {
                         light.restore();
                     }
@@ -536,4 +592,97 @@ fn mystic_thread(shared: Arc<Shared>) {
             break;
         }
     }
+}
+
+fn mystic_thread(shared: Arc<Shared>) {
+    one_color_thread(
+        shared,
+        OneColorSpec {
+            id: MYSTIC_ID,
+            zone: MYSTIC_ZONE,
+            wanted: |c| c.general.experimental_mystic_light,
+            open: open_mystic,
+            problem: |s, e| {
+                mystic_problem(s, e);
+            },
+            min_interval: MYSTIC_MIN_INTERVAL,
+            stop_while_paused: false,
+        },
+    );
+}
+
+// ---------------------------------------------------------------------------
+
+const MYSTIC_GPU_ID: &str = "mystic-gpu";
+const MYSTIC_GPU_ZONE: &str = "mystic:gpu";
+const MYSTIC_GPU_NAME: &str = "MSI Mystic Light graphics card";
+/// Every colour change is several separate I2C transfers on the card's own bus.
+const MYSTIC_GPU_MIN_INTERVAL: Duration = Duration::from_millis(300);
+
+fn mystic_gpu_problem(shared: &Shared, name: &str, error: String) -> Option<mystic_gpu::MysticGpu> {
+    publish(
+        shared,
+        RgbDevice {
+            id: MYSTIC_GPU_ID.into(),
+            name: name.into(),
+            detail: "graphics card I2C · experimental".into(),
+            zones: Vec::new(),
+            error: Some(error),
+        },
+    );
+    None
+}
+
+/// Finds the first NVIDIA card on the built-in list of MSI cards and opens its
+/// lighting controller.
+fn open_mystic_gpu(shared: &Shared) -> Option<mystic_gpu::MysticGpu> {
+    let found = nvapi::gpus().ok().and_then(|gpus| {
+        gpus.into_iter().find_map(|g| {
+            mystic_gpu::find_card(g.vendor, g.device, g.subsystem_vendor, g.subsystem_device).map(|card| (g, card))
+        })
+    });
+    let Some((gpu, card)) = found else {
+        unpublish(shared, MYSTIC_GPU_ID);
+        return None;
+    };
+    match mystic_gpu::MysticGpu::open(Box::new(gpu.bus()), card) {
+        Ok(light) => {
+            let zones = vec![RgbZone {
+                id: MYSTIC_GPU_ZONE.into(),
+                name: "All lights on the card, one colour".into(),
+                fixed_leds: Some(1),
+                max_leds: 1,
+            }];
+            ensure_zone_configs(shared, &zones);
+            publish(
+                shared,
+                RgbDevice {
+                    id: MYSTIC_GPU_ID.into(),
+                    name: card.name.into(),
+                    detail: "graphics card I2C · experimental".into(),
+                    zones,
+                    error: None,
+                },
+            );
+            Some(light)
+        }
+        Err(e) => mystic_gpu_problem(shared, card.name, e),
+    }
+}
+
+fn mystic_gpu_thread(shared: Arc<Shared>) {
+    one_color_thread(
+        shared,
+        OneColorSpec {
+            id: MYSTIC_GPU_ID,
+            zone: MYSTIC_GPU_ZONE,
+            wanted: |c| c.general.experimental_mystic_gpu,
+            open: open_mystic_gpu,
+            problem: |s, e| {
+                mystic_gpu_problem(s, MYSTIC_GPU_NAME, e);
+            },
+            min_interval: MYSTIC_GPU_MIN_INTERVAL,
+            stop_while_paused: true,
+        },
+    );
 }
