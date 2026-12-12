@@ -2,6 +2,23 @@
 
 All notable changes to CFUC are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.1.5] - 2026-12-12
+
+A tester reported that fans did not follow the curves set in the app after quitting CFUC from the tray. The main cause found is that **graphics card fans were never kept**: with *Keep my fan curves running after CFUC closes* on, only motherboard fans were handled, and a card's fans always went back to the card's own curve. Radeon cards are now handled too, and CFUC now tells you what became of every fan. **The Radeon part has not run on a real Radeon card** (this PC has none): it was tested against a simulated driver only.
+
+### Added
+- **Keep my fan curves running after CFUC closes now covers Radeon graphics cards.** When CFUC quits or steps aside it writes your curve (or fixed speed) into the card's own fan curve (cut down to the card's number of points, inside its ranges, with full speed from 88 degrees on), and the card goes on following it until the PC restarts or the graphics driver resets. The card's original curve and Zero-RPM setting stay on record, and the next start gives them back first (a card left like this is not mistaken for a crash). The card applies the curve to its own temperature reading, so it follows the card alone and may run a little faster than your curve. NVIDIA cards cannot do this (their driver takes a fixed speed only) and still go back to the card.
+- **What became of each fan** the last time CFUC closed or paused: kept (and how), or handed back and why not. It is shown in *Settings -> Fan curves after CFUC closes*, included in *Copy system info* and stored in `last-close.json`. Before this, a fan that could not be kept simply went back to the BIOS without a word.
+- The pause message now counts graphics card fans that stay on a curve of their own, and the *Keep my fan curves* switch also appears on PCs whose fan chip cannot do it but that have a Radeon card.
+
+### Changed
+- The tray menu item is now "Quit CFUC" (it said "fans return to automatic", which is not true with curve keeping on), and the Safety list in Settings no longer claims every fan is always handed back.
+
+### Known limitations
+- Whether a Radeon driver holds the curve after CFUC has exited is not known yet (RX 5700 XT included).
+- A kept curve on an ITE chip is still one straight ramp, built to be at least as fast as your curve, driven by a board sensor that can lag behind the processor under heavy load; it can differ from your curve. Nothing about that was changed in this release because it cannot be measured without a board that has the chip.
+- A curve that follows only the graphics card cannot be kept by the motherboard's fan chip, and a header whose speed cannot be read is not kept either; both go back to the BIOS (the new report says which).
+
 ## [0.1.4] - 2026-12-10
 
 MSI graphics-card lighting now also covers Radeon cards, and *Keep my fan curves running after CFUC closes* now also works, in theory, on ITE fan chips. **Neither has run on real hardware**: this PC has no Radeon card and no ITE fan chip, so both were tested against simulated hardware only.

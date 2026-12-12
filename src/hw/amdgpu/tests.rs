@@ -138,6 +138,8 @@ struct MockState {
     writes: Vec<Vec<Point>>,
     attempts: usize,
     zero_sets: Vec<bool>,
+    /// The next write is stored with every speed at 0 (a driver that changed it on the way).
+    mangle_next: bool,
 }
 
 #[derive(Clone)]
@@ -167,6 +169,9 @@ impl FanTuner for Mock {
             2 => Err(TuneError::ResetNeeded),
             _ => {
                 s.points = points.to_vec();
+                if std::mem::take(&mut s.mangle_next) {
+                    s.points.iter_mut().for_each(|p| p.speed = 0);
+                }
                 s.writes.push(points.to_vec());
                 Ok(())
             }
@@ -324,7 +329,7 @@ fn the_original_is_recorded_on_disk_while_we_hold_the_fan() {
     let mut ctl = control(&mock, Some(path.clone()));
     ctl.set_duty_at(Instant::now(), 50.0).unwrap();
     let saved = read_saved(&path);
-    assert_eq!(saved.get("card-1"), Some(&Saved { points: stock(), zero_rpm: Some(true) }));
+    assert_eq!(saved.get("card-1"), Some(&Saved { points: stock(), zero_rpm: Some(true), kept: None }));
     assert!(ctl.restore());
     assert!(!path.exists(), "the record is removed once the fan is handed back");
 }
@@ -332,8 +337,8 @@ fn the_original_is_recorded_on_disk_while_we_hold_the_fan() {
 #[test]
 fn records_of_several_cards_share_one_file() {
     let path = temp_file("several");
-    let a = Saved { points: stock(), zero_rpm: Some(true) };
-    let b = Saved { points: pts(&[(30, 20), (90, 90)]), zero_rpm: None };
+    let a = Saved { points: stock(), zero_rpm: Some(true), kept: None };
+    let b = Saved { points: pts(&[(30, 20), (90, 90)]), zero_rpm: None, kept: None };
     update_saved(&path, "a", Some(&a));
     update_saved(&path, "b", Some(&b));
     assert_eq!(read_saved(&path).len(), 2);
@@ -350,7 +355,7 @@ fn records_of_several_cards_share_one_file() {
 #[test]
 fn a_crashed_session_is_undone_from_its_record() {
     let path = temp_file("crash");
-    update_saved(&path, "card-1", Some(&Saved { points: stock(), zero_rpm: Some(true) }));
+    update_saved(&path, "card-1", Some(&Saved { points: stock(), zero_rpm: Some(true), kept: None }));
     let mock = Mock::new();
     mock.st().points = flat_curve(5, lim(), 30).unwrap(); // what the dead session left
     mock.st().zero = Some(false);
@@ -392,6 +397,197 @@ fn a_leftover_curve_of_ours_is_never_taken_for_the_users_setting() {
     ctl.set_duty_at(Instant::now(), 50.0).unwrap();
     assert!(ctl.restore());
     assert_eq!(mock.st().points, stock());
+}
+
+// ---------------------------------------------------------------------------------------------
+// leaving a curve on the card for after CFUC closes
+// ---------------------------------------------------------------------------------------------
+
+fn users_curve() -> Vec<[f32; 2]> {
+    vec![[40.0, 30.0], [55.0, 40.0], [70.0, 60.0], [80.0, 80.0], [90.0, 100.0]]
+}
+
+fn keep_it() -> GpuKeep {
+    GpuKeep::Curve { points: users_curve(), floor: 20.0, may_stop: false, critical: 88.0 }
+}
+
+fn assert_valid(curve: &[Point], l: Limits, n: usize) {
+    assert_eq!(curve.len(), n);
+    assert!(curve.windows(2).all(|w| w[0].temp < w[1].temp), "temperatures strictly rise: {curve:?}");
+    assert!(curve.windows(2).all(|w| w[0].speed <= w[1].speed), "speeds never fall: {curve:?}");
+    assert!(curve.iter().all(|p| (l.temp.0..=l.temp.1).contains(&p.temp)), "inside the temperature range: {curve:?}");
+    assert!(curve.iter().all(|p| (l.speed.0..=l.speed.1).contains(&p.speed)), "inside the speed range: {curve:?}");
+}
+
+#[test]
+fn the_kept_curve_follows_the_users_points_and_ends_in_the_thermal_rail() {
+    let c = kept_curve(5, lim(), &users_curve(), 20.0, 88.0).unwrap();
+    assert_valid(&c, lim(), 5);
+    assert_eq!(c[0].temp, 25, "the first speed is held down to the card's lowest temperature");
+    assert_eq!(*c.last().unwrap(), Point { temp: 88, speed: 100 }, "full speed from the critical temperature");
+    // The curve the user drew is what the card follows in the middle.
+    let at = |t: i32| {
+        let w = c.windows(2).find(|w| t <= w[1].temp).unwrap();
+        w[0].speed as f32 + (w[1].speed - w[0].speed) as f32 * (t - w[0].temp) as f32 / (w[1].temp - w[0].temp) as f32
+    };
+    for (t, want) in [(55, 40.0), (70, 60.0), (80, 80.0)] {
+        assert!((at(t) - want).abs() <= 6.0, "{t} C: the card runs {} %, the curve says {want} %", at(t));
+    }
+    assert!(at(40) >= 30.0 - 1.0 && at(40) <= 30.0 + 6.0);
+}
+
+#[test]
+fn a_curve_that_ends_early_holds_its_last_speed_until_the_rail() {
+    let c = kept_curve(5, lim(), &[[40.0, 30.0], [60.0, 50.0]], 20.0, 88.0).unwrap();
+    assert_eq!(c, pts(&[(25, 30), (40, 30), (60, 50), (87, 50), (88, 100)]));
+}
+
+#[test]
+fn the_kept_curve_stays_inside_what_the_card_accepts_whatever_it_is_given() {
+    let l = Limits { speed: (20, 100), temp: (30, 95) };
+    let nan = f32::NAN;
+    let odd: Vec<Vec<[f32; 2]>> = vec![
+        vec![[50.0, 0.0]],
+        vec![[200.0, 500.0], [-40.0, -5.0]],
+        vec![[60.0, 70.0], [60.0, 30.0], [60.2, 90.0]],
+        vec![[nan, 50.0], [70.0, nan], [80.0, 90.0]],
+        vec![[70.0, 90.0], [50.0, 20.0], [90.0, 40.0], [30.0, 100.0]],
+        (0..40).map(|i| [30.0 + i as f32 * 1.7, 20.0 + i as f32 * 2.0]).collect(),
+    ];
+    for curve in &odd {
+        for n in [2usize, 3, 5, 8] {
+            for crit in [60.0, 88.0, 150.0] {
+                let c = kept_curve(n, l, curve, 25.0, crit).unwrap_or_else(|| panic!("{curve:?} n={n} crit={crit}"));
+                assert_valid(&c, l, n);
+                assert!(c.iter().all(|p| p.speed >= 25), "never below the floor: {c:?}");
+                assert_eq!(c.last().unwrap().speed, 100, "full speed at the end: {c:?}");
+            }
+        }
+    }
+    assert_eq!(kept_curve(5, lim(), &[], 20.0, 88.0), None, "no curve, nothing to keep");
+    assert_eq!(kept_curve(5, lim(), &[[f32::NAN, 5.0]], 20.0, 88.0), None);
+    assert_eq!(kept_curve(1, lim(), &users_curve(), 20.0, 88.0), None);
+    assert_eq!(kept_curve(5, Limits { speed: (0, 100), temp: (50, 53) }, &users_curve(), 20.0, 88.0), None, "too few degrees");
+}
+
+#[test]
+fn the_card_keeps_the_curve_after_cfuc_lets_go_and_the_original_stays_on_record() {
+    let path = temp_file("keep");
+    let mock = Mock::new();
+    let mut ctl = control(&mock, Some(path.clone()));
+    ctl.set_duty_at(Instant::now(), 50.0).unwrap();
+    let n = ctl.keep(Instant::now(), &keep_it()).unwrap();
+    let want = kept_curve(5, lim(), &users_curve(), 20.0, 88.0).unwrap();
+    assert_eq!(n, 5);
+    assert_eq!(mock.st().points, want);
+    assert!(ctl.is_kept() && ctl.is_controlled(), "still on record as taken over");
+    let attempts = mock.st().attempts;
+    assert!(ctl.finish(), "closing does not undo it");
+    assert_eq!(mock.st().attempts, attempts);
+    assert_eq!(mock.st().points, want);
+    let record = read_saved(&path).remove("card-1").expect("the original stays on record");
+    assert_eq!(record.points, stock());
+    assert_eq!(record.kept, Some(want));
+
+    // An explicit hand-back (the pause, a changed setting) still works.
+    assert!(ctl.restore());
+    assert!(!ctl.is_kept());
+    assert_eq!(mock.st().points, stock());
+    assert!(!path.exists());
+}
+
+#[test]
+fn the_next_start_gives_back_the_cards_own_curve() {
+    let path = temp_file("keep-next");
+    let mock = Mock::new();
+    let mut ctl = control(&mock, Some(path.clone()));
+    ctl.set_duty_at(Instant::now(), 50.0).unwrap();
+    ctl.keep(Instant::now(), &keep_it()).unwrap();
+    assert!(ctl.finish());
+    drop(ctl);
+    assert_ne!(mock.st().points, stock());
+
+    let mut next = control(&mock, Some(path.clone()));
+    assert!(next.force_default());
+    assert_eq!(mock.st().points, stock());
+    assert_eq!(mock.st().zero, Some(true));
+    assert!(!path.exists());
+}
+
+#[test]
+fn a_kept_curve_found_later_is_never_taken_for_the_users_setting() {
+    // Whatever happens before the old record is used (here: the card is simply
+    // taken over again), the kept curve must not end up as "the original".
+    let path = temp_file("keep-again");
+    let mock = Mock::new();
+    let mut ctl = control(&mock, Some(path.clone()));
+    ctl.set_duty_at(Instant::now(), 50.0).unwrap();
+    ctl.keep(Instant::now(), &keep_it()).unwrap();
+    drop(ctl);
+
+    let mut next = control(&mock, Some(path.clone()));
+    next.set_duty_at(Instant::now(), 60.0).unwrap();
+    assert!(next.restore());
+    assert_eq!(mock.st().points, stock(), "the card's own curve, not ours");
+    assert_eq!(mock.st().zero, Some(true));
+}
+
+#[test]
+fn a_fixed_speed_is_kept_as_the_flat_curve_that_holds_it() {
+    let mock = Mock::new();
+    let mut ctl = control(&mock, None);
+    ctl.keep(Instant::now(), &GpuKeep::Fixed { duty: 52.0 }).unwrap();
+    assert_eq!(mock.st().points, flat_curve(5, lim(), 52).unwrap());
+    assert_eq!(mock.st().zero, Some(false), "Zero-RPM stays off so the speed is the speed");
+    assert!(ctl.is_kept());
+    assert!(ctl.finish());
+    assert_eq!(mock.st().points, flat_curve(5, lim(), 52).unwrap());
+}
+
+#[test]
+fn a_fan_that_may_stop_gets_zero_rpm_back_with_the_kept_curve() {
+    let mock = Mock::new();
+    let mut ctl = control(&mock, None);
+    ctl.set_duty_at(Instant::now(), 50.0).unwrap();
+    assert_eq!(mock.st().zero, Some(false));
+    let stop = GpuKeep::Curve { points: users_curve(), floor: 0.0, may_stop: true, critical: 88.0 };
+    ctl.keep(Instant::now(), &stop).unwrap();
+    assert_eq!(mock.st().zero, Some(true));
+}
+
+#[test]
+fn a_keep_that_fails_hands_back_what_was_taken() {
+    let path = temp_file("keep-fail");
+    let mock = Mock::new();
+    mock.st().fail = 1;
+    let mut ctl = control(&mock, Some(path.clone()));
+    assert!(ctl.keep(Instant::now(), &keep_it()).is_err());
+    assert!(!ctl.is_controlled() && !ctl.is_kept());
+    assert_eq!(mock.st().points, stock());
+    assert_eq!(mock.st().zero, Some(true), "Zero-RPM mode is back");
+    assert!(!path.exists());
+
+    // A fan that was held stays held: the normal hand-back still applies to it.
+    mock.st().fail = 0;
+    ctl.set_duty_at(Instant::now(), 50.0).unwrap();
+    mock.st().fail = 1;
+    assert!(ctl.keep(Instant::now(), &keep_it()).is_err());
+    assert!(ctl.is_controlled() && !ctl.is_kept());
+    mock.st().fail = 0;
+    assert!(ctl.finish());
+    assert_eq!(mock.st().points, stock());
+}
+
+#[test]
+fn a_driver_that_does_not_keep_what_was_written_is_not_trusted() {
+    let mock = Mock::new();
+    let mut ctl = control(&mock, None);
+    ctl.set_duty_at(Instant::now(), 50.0).unwrap();
+    mock.st().mangle_next = true;
+    let e = ctl.keep(Instant::now(), &keep_it()).unwrap_err();
+    assert!(e.contains("did not keep"), "{e}");
+    assert!(!ctl.is_kept());
+    assert_eq!(mock.st().points, stock(), "the card's own curve was put back");
 }
 
 #[test]
@@ -1102,6 +1298,41 @@ fn adlx_dropping_the_backend_returns_the_fans_and_releases_everything() {
         assert!(w.terminated, "ADLX is terminated");
         assert_eq!(w.live, 0, "every interface reference was released");
     });
+}
+
+#[test]
+fn adlx_a_kept_curve_outlives_the_backend_and_the_next_start_gives_the_cards_own_back() {
+    let path = temp_file("adlx-keep");
+    let mut amd = open_fake(Some(path.clone()));
+    amd.set_duty(0, 0, 60.0).unwrap();
+    assert_eq!(amd.keep_curve(0, 0, &keep_it()), Ok(5));
+    assert!(amd.is_controlled(0, 0), "still on record, so a crash or the next start can undo it");
+    amd.restore_all();
+    w(|w| assert_ne!(w.states, stock_tuples(), "restore_all leaves a kept fan alone"));
+    drop(amd);
+    w(|w| {
+        assert_ne!(w.states, stock_tuples(), "the curve stays on the card after the backend is gone");
+        assert!(w.terminated, "ADLX is terminated");
+        assert_eq!(w.live, 0, "every interface reference was released");
+    });
+    assert!(path.exists(), "the card's own curve is still on record");
+
+    let mut next = Amd::from_session(attach_session(), Some(path.clone())).unwrap();
+    assert!(!next.is_controlled(0, 0));
+    assert!(next.force_default(0, 0));
+    w(|w| {
+        assert_eq!(w.states, stock_tuples());
+        assert!(w.zero);
+    });
+    assert!(!path.exists());
+    drop(next);
+}
+
+#[test]
+fn adlx_a_card_without_fan_control_has_nothing_to_keep() {
+    let mut amd = open_fake(None);
+    assert!(amd.keep_curve(0, 3, &keep_it()).is_err(), "no such fan");
+    assert!(amd.keep_curve(9, 0, &keep_it()).is_err(), "no such card");
 }
 
 #[test]

@@ -8,10 +8,10 @@ use crate::config::{Calibration, Category, Config, FanConfig, FanMode, Profile};
 use crate::curve::{self, Shaper, Thermal};
 use crate::anticheat;
 use crate::hw::pawnio::{self, PawnIo};
-use crate::hw::gpu::{GpuDesc, GpuReadings, Gpus};
+use crate::hw::gpu::{GpuDesc, GpuKeep, GpuReadings, Gpus, Vendor};
 use crate::hw::{amdcpu, hid, smartfan, superio, sysinfo};
 use crate::takeover::{self, Conflict, Kind};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
@@ -112,6 +112,8 @@ pub struct Snapshot {
     pub paused_by_user: bool,
     /// Anti-cheat components detected right now, even when pausing is switched off.
     pub anticheat: Vec<String>,
+    /// What became of the fans the last time CFUC closed or paused.
+    pub last_close: Option<Arc<LastClose>>,
 }
 
 impl Snapshot {
@@ -296,10 +298,47 @@ struct Journal {
     headers: Vec<(usize, u8, u8)>,
     /// (gpu index, fan index)
     gpu_fans: Vec<(usize, u32)>,
+    /// The part of `gpu_fans` that was left on a curve of its own in the card
+    /// on purpose ("keep fan curves"): the next start gives the card's own curve
+    /// back, and does not take that for the trace of a crash.
+    kept_gpu: Vec<(usize, u32)>,
 }
 
 fn journal_path() -> std::path::PathBuf {
     crate::config::config_dir().join("fan-restore.json")
+}
+
+/// What became of every fan CFUC was driving the last time it closed or paused,
+/// in plain words: kept running on a curve of its own, or handed back, and why.
+/// Saved on disk so the next start can show it ("why does my fan not do what I
+/// set after I close CFUC?") and so a tester can send it along.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct LastClose {
+    /// Seconds since 1970, 0 when unknown.
+    pub when: u64,
+    /// "closed" or "paused".
+    pub how: String,
+    pub lines: Vec<String>,
+}
+
+fn last_close_path() -> std::path::PathBuf {
+    crate::config::config_dir().join("last-close.json")
+}
+
+fn load_last_close() -> Option<Arc<LastClose>> {
+    let text = std::fs::read_to_string(last_close_path()).ok()?;
+    serde_json::from_str::<LastClose>(text.trim_start_matches('\u{feff}')).ok().filter(|l| !l.lines.is_empty()).map(Arc::new)
+}
+
+fn save_last_close(report: &LastClose) {
+    let path = last_close_path();
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::create_dir_all(crate::config::config_dir()).is_ok()
+        && serde_json::to_string(report).is_ok_and(|text| std::fs::write(&tmp, text).is_ok())
+    {
+        let _ = std::fs::rename(&tmp, &path);
+    }
 }
 
 /// What CFUC left programmed in the fan chip's own curve logic when it closed
@@ -318,6 +357,14 @@ fn keep_input(fc: &FanConfig) -> smartfan::FanInput<'_> {
     let may_stop = fc.allow_stop && !fc.category.never_stop();
     let floor = if may_stop { 0.0 } else { fc.category.safety_floor().max(1.0) };
     smartfan::FanInput { mode: fc.mode, fixed: fc.fixed, curve: &fc.curve.points, sources: &fc.curve.sources, floor }
+}
+
+/// What a fan is called in the report of its last close: the name the user gave it.
+fn fan_name(f: &FanRt, fc: &FanConfig) -> String {
+    match fc.name.trim() {
+        "" => f.hw_label.clone(),
+        name => name.to_string(),
+    }
 }
 
 fn kept_path() -> std::path::PathBuf {
@@ -391,6 +438,10 @@ struct Engine {
     ac_seen_at: Instant,
     last_tick: Instant,
     tick: u64,
+    /// Graphics card fans left on a curve of their own in the card (see [`Journal::kept_gpu`]).
+    kept_gpu: Vec<(usize, u32)>,
+    /// What happened to the fans when CFUC last closed or paused.
+    last_close: Option<Arc<LastClose>>,
 }
 
 impl Engine {
@@ -425,6 +476,8 @@ impl Engine {
             ac_seen_at: now,
             last_tick: now,
             tick: 0,
+            kept_gpu: Vec::new(),
+            last_close: load_last_close(),
         }
     }
 
@@ -434,6 +487,7 @@ impl Engine {
             chip: self.sio.as_ref().map(|s| s.chip().to_string()).unwrap_or_default(),
             headers: self.sio.as_ref().map(|s| s.saved_state()).unwrap_or_default(),
             gpu_fans: self.gpu.as_ref().map(|g| g.controlled()).unwrap_or_default(),
+            kept_gpu: self.kept_gpu.clone(),
         };
         if current == self.journal {
             return;
@@ -483,8 +537,16 @@ impl Engine {
             match self.gpu.as_mut() {
                 Some(gpu) => {
                     for (g, fan) in &journal.gpu_fans {
+                        // While an anti-cheat has CFUC stepped aside, a card left on
+                        // purpose is left as it is; it is given back on the next scan.
+                        let on_purpose = journal.kept_gpu.contains(&(*g, *fan));
+                        if on_purpose && self.pause.is_some() {
+                            all_ok = false;
+                            continue;
+                        }
                         let ok = gpu.force_default(*g, *fan);
-                        restored |= ok;
+                        // A card left on purpose is no sign of a session that crashed.
+                        restored |= ok && !on_purpose;
                         all_ok &= ok;
                     }
                 }
@@ -582,7 +644,7 @@ impl Engine {
         // clear the crash record once that has demonstrably worked. With the
         // "keep curves" setting on, the motherboard fans first get the chip's
         // own copy of their curve, which keeps running after this.
-        self.keep_curves();
+        self.keep_curves("closed");
         if let Some(sio) = self.sio.as_mut() {
             sio.restore_all();
         }
@@ -791,29 +853,88 @@ impl Engine {
             self.say("Restored fan settings left over from a session that ended abruptly");
         }
         self.journal = Journal::default();
+        self.kept_gpu.clear();
         // Curves the last session left in the fan chip go back to the
         // firmware's own before CFUC records "the firmware's settings".
         self.take_back_kept_curves();
     }
 
-    /// Sets up the fan chip's own curve for every motherboard fan CFUC drives
-    /// with a curve or a fixed speed, when the user switched that on. Returns
-    /// how many fans were set up. Fans that follow only a graphics card, fans
-    /// left on Auto, and every graphics card fan are not touched here: they go
-    /// back to the firmware as before.
-    fn keep_curves(&mut self) -> usize {
+    /// When the user switched "keep fan curves after CFUC closes" on, leaves every
+    /// fan CFUC drives with a curve or a fixed speed on a curve of its own that
+    /// keeps running with CFUC closed: motherboard fans on the fan chip's own
+    /// curve, Radeon fans on the card's. Returns how many motherboard fans and how
+    /// many graphics card fans were kept, and saves what became of every fan (and
+    /// why, for those that went back to the firmware) for the next start to show.
+    fn keep_curves(&mut self, how: &str) -> (usize, usize) {
         // Diagnostic runs (which keep no settings) and emergency stops leave
         // nothing behind: everything goes straight back to the firmware.
         if !self.shared.persist || self.shared.emergency.load(Ordering::SeqCst) {
-            return 0;
+            return (0, 0);
         }
         let (on, fans) = {
             let cfg = self.shared.config.read().unwrap_or_else(|e| e.into_inner());
             (cfg.general.keep_curves_on_exit, cfg.fans.clone())
         };
+        self.kept_gpu.clear();
+        let mut lines = Vec::new();
+        let kept = if on {
+            let board = self.keep_board_curves(&fans, &mut lines);
+            let gpu = self.keep_gpu_curves(&fans, &mut lines);
+            (board, gpu)
+        } else {
+            lines.push(
+                "\"Keep fan curves after CFUC closes\" was off, so every fan went back to automatic control.".to_string(),
+            );
+            (0, 0)
+        };
+        if on && lines.is_empty() {
+            lines.push("No fan was set to a curve or a fixed speed, so there was nothing to keep.".to_string());
+        }
+        let report = LastClose {
+            when: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
+            how: how.to_string(),
+            lines,
+        };
+        save_last_close(&report);
+        self.last_close = Some(Arc::new(report));
+        kept
+    }
+
+    /// The motherboard half of [`Engine::keep_curves`]: the fan chip's own curve
+    /// for every header CFUC drives. Fans that follow only a graphics card and
+    /// fans left on Auto go back to the firmware.
+    fn keep_board_curves(&mut self, fans: &BTreeMap<String, FanConfig>, lines: &mut Vec<String>) -> usize {
         let cpu_limit = self.system.cpu_limit;
         let cpu_temp = self.cpu.as_ref().and_then(|c| c.temperature());
-        let Some(sio) = self.sio.as_mut().filter(|s| on && s.supports_native_curves()) else { return 0 };
+        // The motherboard fans CFUC was driving: (header, name, mode, fixed speed).
+        let managed: Vec<(usize, String, FanMode, f32)> = self
+            .fans
+            .iter()
+            .filter_map(|f| {
+                let Origin::Motherboard(i) = f.origin else { return None };
+                let fc = fans.get(&f.id)?;
+                (fc.mode != FanMode::Auto).then(|| (i, fan_name(f, fc), fc.mode, fc.fixed))
+            })
+            .collect();
+        if managed.is_empty() {
+            return 0;
+        }
+        let back = |lines: &mut Vec<String>, why: &str| {
+            for (_, name, ..) in &managed {
+                lines.push(format!("{name}: back under the BIOS' control, because {why}."));
+            }
+        };
+        let Some(sio) = self.sio.as_mut() else {
+            back(lines, "the fan chip was not available");
+            return 0;
+        };
+        if !sio.supports_native_curves() {
+            back(lines, "this fan chip has no curve of its own that CFUC can set");
+            return 0;
+        }
+        // Per header: what the chip was left running, or why not.
+        let mut outcome: HashMap<usize, Result<String, String>> = HashMap::new();
+        let mut n = 0;
         if sio.keep_kind() == superio::KeepKind::Ite {
             // These chips plan for themselves (and test what they were given).
             let ctx = smartfan::KeepContext { cpu_limit, cpu_temp };
@@ -833,11 +954,16 @@ impl Engine {
                 provisional.changes.extend_from_slice(changes);
                 let _ = write_kept(&provisional);
             });
-            let mut n = 0;
-            for (_, result) in results {
-                if let Ok(changes) = result {
-                    kept.changes.extend(changes);
-                    n += 1;
+            for (index, result) in results {
+                match result {
+                    Ok(changes) => {
+                        kept.changes.extend(changes);
+                        n += 1;
+                        outcome.insert(index, Ok("the fan chip keeps running a straight ramp that follows your curve".to_string()));
+                    }
+                    Err(e) => {
+                        outcome.insert(index, Err(e));
+                    }
                 }
             }
             if !kept.changes.is_empty() {
@@ -845,44 +971,131 @@ impl Engine {
             } else {
                 let _ = std::fs::remove_file(kept_path());
             }
-            return n;
+        } else {
+            // What the firmware has set for each header: the temperature input it
+            // follows is reused so CFUC does not have to guess which one is the CPU.
+            let natives: Vec<Option<smartfan::Native>> = (0..sio.fan_count()).map(|i| sio.read_native(i)).collect();
+            let all_sources: Vec<u8> = natives.iter().flatten().map(|n| n.source_id()).collect();
+            let mut chip_temps: [Option<i8>; 32] = [None; 32];
+            for n in natives.iter().flatten() {
+                chip_temps[n.source_id() as usize] = n.source_temp;
+            }
+            let mut kept = KeptCurves { chip: sio.chip().to_string(), changes: Vec::new() };
+            for f in &self.fans {
+                let Origin::Motherboard(i) = f.origin else { continue };
+                let Some(fc) = fans.get(&f.id) else { continue };
+                if fc.mode == FanMode::Auto {
+                    continue;
+                }
+                let Some(Some(native)) = natives.get(i) else {
+                    outcome.insert(i, Err("the BIOS's own curve for this header could not be read".to_string()));
+                    continue;
+                };
+                if !sio.is_controlled(i) {
+                    outcome.insert(i, Err("CFUC was not driving this header".to_string()));
+                    continue;
+                }
+                if native.source_id() > smartfan::SOURCE_MASK {
+                    outcome.insert(i, Err("the BIOS runs this header from a temperature source CFUC does not touch".to_string()));
+                    continue;
+                }
+                let input = keep_input(fc);
+                let machine = smartfan::Machine {
+                    own_source: native.source_id(),
+                    all_sources: &all_sources,
+                    cpu_limit,
+                    cpu_temp,
+                    chip_temps: &chip_temps,
+                };
+                let Some(plan) = smartfan::make_plan(&input, &machine) else {
+                    outcome.insert(i, Err("this fan follows only the graphics card, which the fan chip cannot see".to_string()));
+                    continue;
+                };
+                // A failed attempt has already been undone by the chip driver, so
+                // that header simply goes back to the firmware like the others.
+                match sio.keep_curve(i, &plan) {
+                    Ok(changes) => {
+                        kept.changes.extend(changes);
+                        n += 1;
+                        outcome.insert(i, Ok("the fan chip keeps following your curve (four points)".to_string()));
+                        // On record right away, one header at a time.
+                        let _ = write_kept(&kept);
+                    }
+                    Err(e) => {
+                        outcome.insert(i, Err(e));
+                    }
+                }
+            }
+            if kept.changes.is_empty() {
+                let _ = std::fs::remove_file(kept_path());
+            }
         }
-        // What the firmware has set for each header: the temperature input it
-        // follows is reused so CFUC does not have to guess which one is the CPU.
-        let natives: Vec<Option<smartfan::Native>> = (0..sio.fan_count()).map(|i| sio.read_native(i)).collect();
-        let all_sources: Vec<u8> = natives.iter().flatten().map(|n| n.source_id()).collect();
-        let mut chip_temps: [Option<i8>; 32] = [None; 32];
-        for n in natives.iter().flatten() {
-            chip_temps[n.source_id() as usize] = n.source_temp;
+        for (i, name, mode, fixed) in &managed {
+            match outcome.remove(i) {
+                Some(Ok(how)) if *mode == FanMode::Fixed => lines.push(format!("{name}: kept at a fixed {fixed:.0} % ({how}).")),
+                Some(Ok(how)) => lines.push(format!("{name}: kept ({how}).")),
+                Some(Err(why)) => lines.push(format!("{name}: back under the BIOS' control, because {why}.")),
+                None => lines.push(format!("{name}: back under the BIOS' control, because CFUC was not driving this header.")),
+            }
         }
-        let mut kept = KeptCurves { chip: sio.chip().to_string(), changes: Vec::new() };
+        n
+    }
+
+    /// The graphics card half of [`Engine::keep_curves`]: Radeon cards take a fan
+    /// curve of their own, which stays in the card after CFUC has closed. NVIDIA's
+    /// driver takes a fixed speed only, so those fans go back to the card.
+    fn keep_gpu_curves(&mut self, fans: &BTreeMap<String, FanConfig>, lines: &mut Vec<String>) -> usize {
+        let Some(gpu) = self.gpu.as_mut() else { return 0 };
         let mut n = 0;
         for f in &self.fans {
-            let Origin::Motherboard(i) = f.origin else { continue };
-            let (Some(fc), Some(Some(native))) = (fans.get(&f.id), natives.get(i)) else { continue };
-            if !sio.is_controlled(i) || native.source_id() > smartfan::SOURCE_MASK {
+            let Origin::Gpu { gpu: g, fan } = f.origin else { continue };
+            let Some(fc) = fans.get(&f.id) else { continue };
+            if fc.mode == FanMode::Auto {
                 continue;
             }
-            let input = keep_input(fc);
-            let machine = smartfan::Machine {
-                own_source: native.source_id(),
-                all_sources: &all_sources,
-                cpu_limit,
-                cpu_temp,
-                chip_temps: &chip_temps,
-            };
-            let Some(plan) = smartfan::make_plan(&input, &machine) else { continue };
-            // A failed attempt has already been undone by the chip driver, so
-            // that header simply goes back to the firmware like the others.
-            if let Ok(changes) = sio.keep_curve(i, &plan) {
-                kept.changes.extend(changes);
-                n += 1;
-                // On record right away, one header at a time.
-                let _ = write_kept(&kept);
+            let Some(desc) = gpu.gpus.get(g).cloned() else { continue };
+            if !desc.can_control {
+                continue;
             }
-        }
-        if kept.changes.is_empty() {
-            let _ = std::fs::remove_file(kept_path());
+            let name = fan_name(f, fc);
+            let input = keep_input(fc);
+            let own = format!("gpu{g}");
+            let spec = match fc.mode {
+                FanMode::Fixed => Ok(GpuKeep::Fixed { duty: fc.fixed.max(input.floor) }),
+                _ if fc.curve.sources.is_empty() || fc.curve.sources.contains(&own) => Ok(GpuKeep::Curve {
+                    points: fc.curve.points.clone(),
+                    floor: input.floor,
+                    may_stop: fc.allow_stop && !fc.category.never_stop(),
+                    critical: GPU_CRITICAL,
+                }),
+                _ => Err("this curve follows other sensors than the card's own, and the card cannot see those".to_string()),
+            };
+            let result = match spec {
+                _ if desc.vendor == Vendor::Nvidia => Err(
+                    "NVIDIA's driver takes a fixed fan speed only, no curve, so nothing can be left running on the card".to_string(),
+                ),
+                Err(why) => Err(why),
+                Ok(spec) => gpu.keep_curve(g, fan, &spec).map(|points| (spec, points)),
+            };
+            match result {
+                Ok((spec, points)) => {
+                    n += 1;
+                    self.kept_gpu.push((g, fan));
+                    let until = "until Windows restarts or the graphics driver resets";
+                    lines.push(match spec {
+                        GpuKeep::Fixed { duty } => format!("{name}: kept at a fixed {duty:.0} % on the card {until}."),
+                        GpuKeep::Curve { .. } => {
+                            let alone = if fc.curve.sources.iter().any(|s| *s != own) {
+                                " It follows the card's own temperature only; the card cannot see the other sensors."
+                            } else {
+                                ""
+                            };
+                            format!("{name}: kept. The card keeps running your curve ({points} points) {until}.{alone}")
+                        }
+                    });
+                }
+                Err(why) => lines.push(format!("{name}: back under the card's own control, because {why}.")),
+            }
         }
         n
     }
@@ -1215,7 +1428,7 @@ impl Engine {
     /// anti-cheat's way. (PawnIO is a Plug and Play driver, so Windows keeps it
     /// loaded; `sc stop` is refused with error 1052.)
     fn enter_pause(&mut self, reason: String) {
-        let kept = self.keep_curves();
+        let (kept_board, kept_gpu) = self.keep_curves("paused");
         if let Some(sio) = self.sio.as_mut() {
             sio.restore_all();
         }
@@ -1238,12 +1451,23 @@ impl Engine {
         self.held.clear();
         self.shared.hw_paused.store(true, Ordering::SeqCst);
 
-        self.say(match kept {
-            0 => format!("Paused ({reason}). Your fans are back under BIOS control."),
-            n => format!(
-                "Paused ({reason}). {n} motherboard fan{} keep{} following the curve inside the fan chip; the rest are back under BIOS control.",
-                if n == 1 { "" } else { "s" },
-                if n == 1 { "s" } else { "" }
+        let plural = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
+        self.say(match (kept_board, kept_gpu) {
+            (0, 0) => format!("Paused ({reason}). Your fans are back under BIOS control."),
+            (b, 0) => format!(
+                "Paused ({reason}). {} follow{} the curve inside the fan chip; the rest are back under BIOS control.",
+                plural(b, "motherboard fan"),
+                if b == 1 { "s" } else { "" }
+            ),
+            (0, g) => format!(
+                "Paused ({reason}). {} follow{} the curve inside the card; the rest are back under BIOS control.",
+                plural(g, "graphics card fan"),
+                if g == 1 { "s" } else { "" }
+            ),
+            (b, g) => format!(
+                "Paused ({reason}). {} and {} keep following their curves on the fan chip and the card; the rest are back under BIOS control.",
+                plural(b, "motherboard fan"),
+                plural(g, "graphics card fan")
             ),
         });
         self.pause = Some(reason);
@@ -1326,6 +1550,7 @@ impl Engine {
             paused: self.pause.clone(),
             paused_by_user: self.manual_pause,
             anticheat: self.detected.clone(),
+            last_close: self.last_close.clone(),
         };
         *self.shared.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(snap);
         self.shared.request_repaint();
@@ -1720,6 +1945,7 @@ impl Engine {
             paused: None,
             paused_by_user: false,
             anticheat: self.detected.clone(),
+            last_close: self.last_close.clone(),
         };
         *self.shared.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(snap);
         self.shared.request_repaint();
@@ -1760,4 +1986,218 @@ pub fn apply_recommended(cfg: &mut Config, snap: &Snapshot, profile: Profile) ->
         count += 1;
     }
     count
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Curve;
+    use crate::hw::gpu::{GpuBackend, GpuDesc, GpuReadings};
+
+    type Calls = Arc<Mutex<Vec<(usize, u32, GpuKeep)>>>;
+
+    /// A card that records what it was asked to keep.
+    struct Card {
+        descs: Vec<GpuDesc>,
+        calls: Calls,
+        fail: bool,
+    }
+
+    impl GpuBackend for Card {
+        fn gpus(&self) -> &[GpuDesc] {
+            &self.descs
+        }
+        fn read(&self, _: usize) -> GpuReadings {
+            GpuReadings::default()
+        }
+        fn set_duty(&mut self, _: usize, _: u32, _: f32) -> Result<(), String> {
+            Ok(())
+        }
+        fn is_controlled(&self, _: usize, _: u32) -> bool {
+            false
+        }
+        fn restore(&mut self, _: usize, _: u32) -> bool {
+            true
+        }
+        fn force_default(&mut self, _: usize, _: u32) -> bool {
+            true
+        }
+        fn controlled(&self) -> Vec<(usize, u32)> {
+            Vec::new()
+        }
+        fn restore_all(&mut self) {}
+        fn keep_curve(&mut self, gpu: usize, fan: u32, keep: &GpuKeep) -> Result<usize, String> {
+            self.calls.lock().unwrap().push((gpu, fan, keep.clone()));
+            if self.fail { Err("the driver said no".into()) } else { Ok(5) }
+        }
+        fn report(&self) -> Vec<String> {
+            Vec::new()
+        }
+    }
+
+    fn desc(name: &str, vendor: Vendor) -> GpuDesc {
+        GpuDesc {
+            name: name.into(),
+            vendor,
+            api: "test",
+            fan_count: 1,
+            duty_range: (0.0, 100.0),
+            integrated: false,
+            can_control: true,
+            verified: false,
+            note: String::new(),
+        }
+    }
+
+    fn engine(descs: Vec<GpuDesc>, fail: bool) -> (Engine, Calls) {
+        let (tx, rx) = mpsc::channel();
+        let shared = Arc::new(Shared {
+            config: RwLock::new(Config::default()),
+            snapshot: Mutex::new(Arc::new(Snapshot::default())),
+            rgb: Mutex::new(Vec::new()),
+            tx: Mutex::new(tx.clone()),
+            quit: AtomicBool::new(false),
+            repaint: Mutex::new(None),
+            rgb_generation: AtomicU32::new(0),
+            hw_paused: AtomicBool::new(false),
+            threads: Mutex::new(Vec::new()),
+            engine_done: AtomicBool::new(false),
+            persist: false,
+            emergency: AtomicBool::new(false),
+        });
+        let mut e = Engine::new(shared, rx, tx);
+        let calls: Calls = Arc::default();
+        let n = descs.len();
+        e.gpu = Some(Gpus::from_backends(vec![Box::new(Card { descs, calls: calls.clone(), fail })]));
+        e.fans = (0..n)
+            .map(|g| FanRt {
+                id: format!("gpu{g}:0"),
+                origin: Origin::Gpu { gpu: g, fan: 0 },
+                hw_label: format!("Card {g} fan 1"),
+                duty_min: 0.0,
+                shaper: Shaper::default(),
+                last_cmd: None,
+                last_write: Instant::now(),
+                contention: 0,
+                bios_duty: None,
+                kick_until: None,
+                problem: None,
+            })
+            .collect();
+        (e, calls)
+    }
+
+    fn fan(mode: FanMode, sources: &[&str]) -> FanConfig {
+        FanConfig {
+            name: "Front".into(),
+            category: Category::Gpu,
+            mode,
+            fixed: 55.0,
+            curve: Curve { sources: sources.iter().map(|s| s.to_string()).collect(), ..Curve::default() },
+            ..FanConfig::default()
+        }
+    }
+
+    fn configs(items: Vec<(&str, FanConfig)>) -> BTreeMap<String, FanConfig> {
+        items.into_iter().map(|(id, fc)| (id.to_string(), fc)).collect()
+    }
+
+    #[test]
+    fn a_radeon_fan_on_the_cards_own_curve_is_kept_with_the_users_points_and_the_thermal_rail() {
+        let (mut e, calls) = engine(vec![desc("AMD Radeon RX 5700 XT", Vendor::Amd)], false);
+        let mut lines = Vec::new();
+        let n = e.keep_gpu_curves(&configs(vec![("gpu0:0", fan(FanMode::Curve, &["gpu0"]))]), &mut lines);
+        assert_eq!(n, 1);
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        match &calls[0] {
+            (0, 0, GpuKeep::Curve { points, floor, may_stop, critical }) => {
+                assert_eq!(points, &Curve::default().points);
+                assert_eq!((*floor, *may_stop, *critical), (1.0, false, GPU_CRITICAL));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(e.kept_gpu, vec![(0, 0)]);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with("Front: kept.") && lines[0].contains("5 points") && lines[0].contains("restarts"), "{lines:?}");
+    }
+
+    #[test]
+    fn a_fixed_speed_is_kept_and_a_fan_that_may_stop_gets_its_floor_of_zero() {
+        let (mut e, calls) = engine(vec![desc("AMD Radeon RX 7800 XT", Vendor::Amd)], false);
+        let mut lines = Vec::new();
+        e.keep_gpu_curves(&configs(vec![("gpu0:0", fan(FanMode::Fixed, &[]))]), &mut lines);
+        assert_eq!(calls.lock().unwrap()[0].2, GpuKeep::Fixed { duty: 55.0 });
+        assert!(lines[0].contains("fixed 55 %"), "{lines:?}");
+
+        let (mut e, calls) = engine(vec![desc("AMD Radeon RX 7800 XT", Vendor::Amd)], false);
+        let mut stop = fan(FanMode::Curve, &[]);
+        stop.allow_stop = true;
+        e.keep_gpu_curves(&configs(vec![("gpu0:0", stop)]), &mut Vec::new());
+        let first = calls.lock().unwrap()[0].2.clone();
+        match first {
+            GpuKeep::Curve { floor, may_stop, .. } => assert_eq!((floor, may_stop), (0.0, true)),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn what_cannot_be_kept_goes_back_and_the_report_says_why() {
+        // 0: a Radeon fan that follows only the processor, 1: an NVIDIA fan, 2: one left on Auto,
+        // 3: a Radeon fan whose driver refuses.
+        let descs = vec![
+            desc("AMD Radeon RX 7800 XT", Vendor::Amd),
+            desc("NVIDIA GeForce RTX 3080", Vendor::Nvidia),
+            desc("AMD Radeon RX 6600", Vendor::Amd),
+        ];
+        let (mut e, calls) = engine(descs, false);
+        let mut lines = Vec::new();
+        let n = e.keep_gpu_curves(
+            &configs(vec![
+                ("gpu0:0", fan(FanMode::Curve, &["cpu"])),
+                ("gpu1:0", fan(FanMode::Curve, &["gpu1"])),
+                ("gpu2:0", fan(FanMode::Auto, &[])),
+            ]),
+            &mut lines,
+        );
+        assert_eq!(n, 0);
+        assert!(calls.lock().unwrap().is_empty(), "nothing was asked of a card that cannot do it");
+        assert!(e.kept_gpu.is_empty());
+        assert_eq!(lines.len(), 2, "fans on Auto are not mentioned: {lines:?}");
+        assert!(lines[0].contains("other sensors") && lines[0].contains("card's own control"), "{lines:?}");
+        assert!(lines[1].contains("NVIDIA") && lines[1].contains("fixed fan speed only"), "{lines:?}");
+
+        let (mut e, _) = engine(vec![desc("AMD Radeon RX 7800 XT", Vendor::Amd)], true);
+        let mut lines = Vec::new();
+        assert_eq!(e.keep_gpu_curves(&configs(vec![("gpu0:0", fan(FanMode::Curve, &[]))]), &mut lines), 0);
+        assert!(e.kept_gpu.is_empty());
+        assert_eq!(lines, vec!["Front: back under the card's own control, because the driver said no.".to_string()]);
+    }
+
+    #[test]
+    fn a_curve_that_also_follows_other_sensors_is_kept_on_the_cards_temperature_alone() {
+        let (mut e, _) = engine(vec![desc("AMD Radeon RX 7800 XT", Vendor::Amd)], false);
+        let mut lines = Vec::new();
+        e.keep_gpu_curves(&configs(vec![("gpu0:0", fan(FanMode::Curve, &["cpu", "gpu0"]))]), &mut lines);
+        assert!(lines[0].contains("card's own temperature only"), "{lines:?}");
+    }
+
+    #[test]
+    fn the_journal_remembers_which_card_fans_were_left_on_purpose() {
+        // The journal of a session that closed with a curve left in the card.
+        let journal = Journal { gpu_fans: vec![(0, 0)], kept_gpu: vec![(0, 0)], ..Journal::default() };
+        let text = serde_json::to_string(&journal).unwrap();
+        assert_eq!(serde_json::from_str::<Journal>(&text).unwrap(), journal);
+        // An older journal has no such field and still reads.
+        let old: Journal = serde_json::from_str(r#"{"chip":"","headers":[],"gpu_fans":[[0,0]]}"#).unwrap();
+        assert!(old.kept_gpu.is_empty());
+    }
+
+    #[test]
+    fn the_last_close_report_survives_a_round_trip_and_an_old_file_reads() {
+        let report = LastClose { when: 1_700_000_000, how: "closed".into(), lines: vec!["Front: kept.".into()] };
+        let text = serde_json::to_string(&report).unwrap();
+        assert_eq!(serde_json::from_str::<LastClose>(&text).unwrap(), report);
+        assert_eq!(serde_json::from_str::<LastClose>("{}").unwrap(), LastClose::default());
+    }
 }

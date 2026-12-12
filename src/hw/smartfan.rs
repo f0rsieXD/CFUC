@@ -204,6 +204,37 @@ fn pct_to_duty(p: f32) -> u8 {
     (p.clamp(0.0, 100.0) * 2.55).round() as u8
 }
 
+/// Brings a cleaned curve (temperatures rising, at least one point) to exactly
+/// `n` points: too few and the widest gap is split (a single point becomes a
+/// flat line); too many and the interior point that sits closest to the line
+/// through its neighbours is dropped, so the ends stay and the bends that matter
+/// least go first.
+pub fn fit_count(mut clean: Vec<(f32, f32)>, n: usize) -> Vec<(f32, f32)> {
+    while clean.len() < n {
+        if clean.len() == 1 {
+            let (t, d) = clean[0];
+            clean = vec![(t - 20.0, d), (t, d), (t + 20.0, d)];
+            continue;
+        }
+        let (i, _) = clean.windows(2).enumerate().max_by(|a, b| (a.1[1].0 - a.1[0].0).total_cmp(&(b.1[1].0 - b.1[0].0))).unwrap();
+        let mid = ((clean[i].0 + clean[i + 1].0) / 2.0, (clean[i].1 + clean[i + 1].1) / 2.0);
+        clean.insert(i + 1, mid);
+    }
+    while clean.len() > n.max(2) {
+        let mut best = (1, f32::MAX);
+        for i in 1..clean.len() - 1 {
+            let (a, b, c) = (clean[i - 1], clean[i], clean[i + 1]);
+            let line = a.1 + (c.1 - a.1) * (b.0 - a.0) / (c.0 - a.0);
+            let off = (b.1 - line).abs();
+            if off < best.1 {
+                best = (i, off);
+            }
+        }
+        clean.remove(best.0);
+    }
+    clean
+}
+
 /// Reduces a curve of any length to the chip's four points: the ends stay, and
 /// the points that bend the line least are dropped first. Duty never falls
 /// below `floor` (the fan's stall threshold) and never decreases with
@@ -229,30 +260,7 @@ pub fn reduce_curve(curve: &[[f32; 2]], floor: f32) -> [(u8, u8); POINTS] {
     if clean.is_empty() {
         clean.push((50.0, 100.0));
     }
-    // Too few: split the widest gap; a single point becomes a flat line.
-    while clean.len() < POINTS {
-        if clean.len() == 1 {
-            let (t, d) = clean[0];
-            clean = vec![(t - 20.0, d), (t, d), (t + 20.0, d)];
-            continue;
-        }
-        let (i, _) = clean.windows(2).enumerate().max_by(|a, b| (a.1[1].0 - a.1[0].0).total_cmp(&(b.1[1].0 - b.1[0].0))).unwrap();
-        let mid = ((clean[i].0 + clean[i + 1].0) / 2.0, (clean[i].1 + clean[i + 1].1) / 2.0);
-        clean.insert(i + 1, mid);
-    }
-    // Too many: drop the interior point that sits closest to the line through its neighbours.
-    while clean.len() > POINTS {
-        let mut best = (1, f32::MAX);
-        for i in 1..clean.len() - 1 {
-            let (a, b, c) = (clean[i - 1], clean[i], clean[i + 1]);
-            let line = a.1 + (c.1 - a.1) * (b.0 - a.0) / (c.0 - a.0);
-            let off = (b.1 - line).abs();
-            if off < best.1 {
-                best = (i, off);
-            }
-        }
-        clean.remove(best.0);
-    }
+    let clean = fit_count(clean, POINTS);
     // Whole degrees, strictly rising, inside what the chip stores.
     let mut temps: Vec<i32> = clean.iter().map(|p| p.0.round() as i32).collect();
     for i in 1..POINTS {

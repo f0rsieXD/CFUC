@@ -27,7 +27,8 @@
 //! This backend has been tested against a simulated driver only; it has not
 //! yet run on a real Radeon card (the author has none).
 
-use super::gpu::{GpuBackend, GpuDesc, GpuReadings, Vendor};
+use super::gpu::{GpuBackend, GpuDesc, GpuKeep, GpuReadings, Vendor};
+use super::smartfan::fit_count;
 use super::win::wide;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -162,6 +163,85 @@ pub fn generic_curve(n: usize, limits: Limits) -> Option<Vec<Point>> {
     (out.last()?.temp <= tmax).then_some(out)
 }
 
+/// The curve a card is left running when CFUC closes with "keep fan curves"
+/// on: the user's own points, cleaned up for the driver (inside its ranges,
+/// temperatures strictly rising, speeds never falling, never below `floor`),
+/// plus the rail that CFUC's own thermal limit would have supplied: full speed
+/// from `critical` on. A curve that ends below that keeps its last speed up to
+/// just before it, as CFUC's own curve does. Cut down to `n` points (the number
+/// the driver takes) by dropping the bends that matter least. `None` when the
+/// curve has no usable point or the card's temperature range is too narrow.
+pub fn kept_curve(n: usize, limits: Limits, curve: &[[f32; 2]], floor: f32, critical: f32) -> Option<Vec<Point>> {
+    if n < 2 || !limits.valid() {
+        return None;
+    }
+    let (smin, smax) = limits.speed;
+    let (tmin, tmax) = limits.temp;
+    if tmax - tmin < n as i32 {
+        return None;
+    }
+    let lo = (floor.max(0.0).ceil() as i32).clamp(smin, smax);
+    let crit = (critical.floor() as i32).clamp(tmin + 2, tmax);
+    let mut pts: Vec<(f32, f32)> = curve
+        .iter()
+        .filter(|p| p[0].is_finite() && p[1].is_finite())
+        .map(|p| (p[0].clamp(tmin as f32, tmax as f32), p[1].clamp(lo as f32, smax as f32)))
+        .collect();
+    pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut clean: Vec<(f32, f32)> = Vec::new();
+    for (t, d) in pts {
+        match clean.last_mut() {
+            Some(last) if (last.0 - t).abs() < 0.5 => last.1 = last.1.max(d),
+            _ => clean.push((t, d)),
+        }
+    }
+    let mut peak = lo as f32;
+    for p in &mut clean {
+        peak = peak.max(p.1);
+        p.1 = peak;
+    }
+    let first = *clean.first()?;
+    // Below the first point its speed holds; say so at the card's lowest temperature.
+    if first.0 > tmin as f32 + 0.5 {
+        clean.insert(0, (tmin as f32, first.1));
+    }
+    // Full speed from the critical temperature on, and until just before it the
+    // speed the curve has there (its last speed, if it ends sooner).
+    let rail = crit as f32 - 1.0;
+    let hold = clean
+        .windows(2)
+        .find(|w| rail <= w[1].0)
+        .map(|w| if rail <= w[0].0 { w[0].1 } else { w[0].1 + (w[1].1 - w[0].1) * (rail - w[0].0) / (w[1].0 - w[0].0) })
+        .unwrap_or_else(|| clean.last().map_or(lo as f32, |p| p.1));
+    clean.retain(|p| p.0 < rail);
+    clean.push((rail, hold));
+    clean.push((crit as f32, smax as f32));
+    let fitted = fit_count(clean, n);
+    // Whole degrees, strictly rising, inside what the card accepts.
+    let mut temps: Vec<i32> = fitted.iter().map(|p| p.0.round() as i32).collect();
+    temps[0] = temps[0].max(tmin);
+    for i in 1..n {
+        temps[i] = temps[i].max(temps[i - 1] + 1);
+    }
+    if temps[n - 1] > tmax {
+        temps[n - 1] = tmax;
+        for i in (0..n - 1).rev() {
+            temps[i] = temps[i].min(temps[i + 1] - 1);
+        }
+    }
+    if temps[0] < tmin {
+        return None;
+    }
+    let mut out = Vec::with_capacity(n);
+    let mut speed = lo;
+    for (t, p) in temps.iter().zip(&fitted) {
+        speed = speed.max((p.1.round() as i32).clamp(lo, smax));
+        out.push(Point { temp: *t, speed });
+    }
+    debug_assert!(out.windows(2).all(|w| w[0].temp < w[1].temp));
+    Some(out)
+}
+
 pub fn quantize(duty: f32, limits: Limits) -> i32 {
     let q = ((duty / DUTY_STEP).round() * DUTY_STEP) as i32;
     q.clamp(limits.speed.0, limits.speed.1)
@@ -205,6 +285,11 @@ pub trait FanTuner: Send {
 struct Saved {
     points: Vec<Point>,
     zero_rpm: Option<bool>,
+    /// The curve CFUC left in the card when it closed with "keep fan curves"
+    /// on. A later start that finds exactly this curve there knows it is not the
+    /// user's own and keeps the original above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kept: Option<Vec<Point>>,
 }
 
 type SavedFile = BTreeMap<String, Saved>;
@@ -251,6 +336,10 @@ pub struct FanControl {
     original: Option<Saved>,
     held: Option<Held>,
     retry_at: Option<(Instant, String)>,
+    /// The card was left on a curve of its own for after CFUC closes: it is
+    /// not handed back by [`FanControl::finish`], only by an explicit restore
+    /// (or, after a restart, by the record in `saved_path`).
+    kept: bool,
 }
 
 impl FanControl {
@@ -259,7 +348,11 @@ impl FanControl {
         if !limits.valid() {
             return Err("the driver reported an unusable fan speed range".into());
         }
-        Ok(Self { tuner, key, limits, saved_path, original: None, held: None, retry_at: None })
+        Ok(Self { tuner, key, limits, saved_path, original: None, held: None, retry_at: None, kept: false })
+    }
+
+    pub fn is_kept(&self) -> bool {
+        self.kept
     }
 
     pub fn limits(&self) -> Limits {
@@ -284,13 +377,23 @@ impl FanControl {
         // A curve of our own shape means an earlier session ended without
         // cleaning up; do not treat it as the user's setting. (A factory curve
         // with a different number of points could not be written back.)
-        if looks_like_ours(&points, self.limits) {
+        // The curve a previous session left on purpose (it is on record): the
+        // record still holds the user's own curve, which is what counts.
+        let left_on_purpose = self
+            .saved_path
+            .as_deref()
+            .and_then(|p| read_saved(p).remove(&self.key))
+            .filter(|r| r.kept.as_deref() == Some(points.as_slice()));
+        if let Some(record) = left_on_purpose {
+            points = record.points;
+            zero_rpm = record.zero_rpm;
+        } else if looks_like_ours(&points, self.limits) {
             if let Some(stock) = self.tuner.default_points().filter(|s| s.len() == points.len()) {
                 points = stock;
                 zero_rpm = self.tuner.default_zero_rpm().or(zero_rpm);
             }
         }
-        let saved = Saved { points, zero_rpm };
+        let saved = Saved { points, zero_rpm, kept: None };
         // Written before anything is changed, so a crash cannot lose it.
         if let Some(path) = &self.saved_path {
             update_saved(path, &self.key, Some(&saved));
@@ -355,7 +458,69 @@ impl FanControl {
         }
         self.tuner.write_points(&want).map_err(|e| e.to_string())?;
         self.held = Some(Held { duty: q, checked: now });
+        self.kept = false;
         Ok(())
+    }
+
+    /// Leaves the card running the fan setup on a curve of its own after CFUC
+    /// closes: a fixed speed as the flat curve that holds it, or the user's
+    /// curve cut down to the points the driver takes. The card's original curve
+    /// stays on record, so the next start (or [`FanControl::restore`]) can give
+    /// it back. Returns the number of points the card's curve has. On failure the
+    /// card is left as it was before the attempt (still held, if it was held).
+    pub fn keep(&mut self, now: Instant, keep: &GpuKeep) -> Result<usize, String> {
+        let was_held = self.held.is_some();
+        let result = self.keep_inner(now, keep);
+        if result.is_err() && !was_held && self.original.is_some() && !self.kept {
+            // Nothing of ours was ever written: hand back what was taken (Zero-RPM mode).
+            self.abandon();
+        }
+        result
+    }
+
+    fn keep_inner(&mut self, now: Instant, keep: &GpuKeep) -> Result<usize, String> {
+        if self.original.is_none() {
+            self.take_over()?;
+        }
+        let original = self.original.clone().ok_or("the card is not under CFUC's control")?;
+        let n = original.points.len();
+        let (want, may_stop) = match keep {
+            GpuKeep::Fixed { duty } => {
+                // Held already, normally; this also writes it if it is not.
+                self.hold(now, *duty)?;
+                let q = quantize(*duty, self.limits);
+                (flat_curve(n, self.limits, q).ok_or("the driver's fan curve cannot hold a fixed speed")?, false)
+            }
+            GpuKeep::Curve { points, floor, may_stop, critical } => {
+                let want = kept_curve(n, self.limits, points, *floor, *critical)
+                    .ok_or("the card's fan curve cannot take this curve (not enough usable points)")?;
+                self.tuner.write_points(&want).map_err(|e| e.to_string())?;
+                (want, *may_stop)
+            }
+        };
+        // The card must show what was written, or the driver changed it on the way.
+        let near = |a: &Point, b: &Point| (a.temp - b.temp).abs() <= 2 && (a.speed - b.speed).abs() <= 2;
+        let stuck = self.tuner.read_points().is_ok_and(|p| p.len() == want.len() && p.iter().zip(&want).all(|(a, b)| near(a, b)));
+        if !stuck {
+            self.restore();
+            return Err("the driver did not keep the curve written to it".into());
+        }
+        if may_stop && original.zero_rpm == Some(true) {
+            // The fan may stop at low temperatures again, as the card does on its own.
+            let _ = self.tuner.set_zero_rpm(true);
+        }
+        if let Some(path) = &self.saved_path {
+            update_saved(path, &self.key, Some(&Saved { kept: Some(want.clone()), ..original }));
+        }
+        self.held = None;
+        self.kept = true;
+        Ok(want.len())
+    }
+
+    /// What is done to a fan when CFUC ends: handed back, unless it was left
+    /// on a curve of its own on purpose.
+    pub fn finish(&mut self) -> bool {
+        if self.kept { true } else { self.restore() }
     }
 
     /// Gives the fan back: the original curve and Zero-RPM mode.
@@ -370,6 +535,7 @@ impl FanControl {
         self.original = None;
         self.held = None;
         self.retry_at = None;
+        self.kept = false;
         if let Some(path) = &self.saved_path {
             update_saved(path, &self.key, None);
         }
@@ -405,6 +571,7 @@ impl FanControl {
             let _ = self.tuner.set_zero_rpm(zr);
         }
         self.held = None;
+        self.kept = false;
         if let Some(path) = &self.saved_path {
             update_saved(path, &self.key, None);
         }
@@ -1235,11 +1402,19 @@ impl GpuBackend for Amd {
     }
 
     fn restore_all(&mut self) {
+        // A fan left on a curve of its own on purpose stays on it; the record
+        // of the card's own curve lets the next start give that back.
         for c in &mut self.cards {
             if let Some(f) = &mut c.fan {
-                f.restore();
+                f.finish();
             }
         }
+    }
+
+    fn keep_curve(&mut self, gpu: usize, fan: u32, keep: &GpuKeep) -> Result<usize, String> {
+        let card = self.cards.get_mut(gpu).ok_or("no such graphics card")?;
+        let ctl = card.fan.as_mut().filter(|_| fan == 0).ok_or("this card has no controllable fan")?;
+        ctl.keep(Instant::now(), keep)
     }
 
     fn report(&self) -> Vec<String> {

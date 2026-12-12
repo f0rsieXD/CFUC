@@ -438,7 +438,7 @@ pub fn cooling(ui: &mut Ui, st: &mut UiState, cfg: &mut Config, snap: &Snapshot,
         profiles_tab(ui, st, cfg, snap);
         return;
     }
-    if snap.system.native_curves {
+    if keep_possible(snap) {
         let hint = keep_curves_hint(cfg, snap);
         toggle_row(ui, &mut cfg.general.keep_curves_on_exit, "Keep my fan curves running after CFUC closes", &hint);
         ui.add_space(4.0);
@@ -543,41 +543,80 @@ pub fn cooling(ui: &mut Ui, st: &mut UiState, cfg: &mut Config, snap: &Snapshot,
     });
 }
 
-/// The motherboard fans the fan chip would keep running after CFUC closes:
-/// those on a curve or a fixed speed that follow the processor or a board sensor.
-fn keepable_fans(cfg: &Config, snap: &Snapshot) -> (usize, usize) {
-    let mut keepable = 0;
-    let mut total = 0;
+/// Whether CFUC can leave anything running after it closes on this PC: the fan
+/// chip's own curve, or the curve of a Radeon card.
+fn keep_possible(snap: &Snapshot) -> bool {
+    snap.system.native_curves || snap.system.gpus.iter().any(|g| g.vendor == Vendor::Amd && g.can_control)
+}
+
+/// The fans that would keep running after CFUC closes, out of those that could:
+/// (motherboard fans on a curve or a fixed speed that follow the processor or a
+/// board sensor, motherboard fans with a speed) and (Radeon fans on a fixed speed
+/// or a curve that follows the card, Radeon fans).
+fn keepable_fans(cfg: &Config, snap: &Snapshot) -> ((usize, usize), (usize, usize)) {
+    let (mut board, mut board_total, mut gpu, mut gpu_total) = (0, 0, 0, 0);
     for f in &snap.fans {
-        if !matches!(f.origin, engine::Origin::Motherboard(_)) || f.rpm.is_none() {
-            continue; // a header with nothing plugged in does not count
-        }
-        total += 1;
-        if let Some(fc) = cfg.fans.get(&f.id) {
-            if fc.mode == FanMode::Fixed || (fc.mode == FanMode::Curve && crate::hw::smartfan::can_follow(&fc.curve.sources)) {
-                keepable += 1;
+        match f.origin {
+            engine::Origin::Motherboard(_) => {
+                if f.rpm.is_none() {
+                    continue; // a header with nothing plugged in does not count
+                }
+                board_total += 1;
+                if let Some(fc) = cfg.fans.get(&f.id) {
+                    if fc.mode == FanMode::Fixed || (fc.mode == FanMode::Curve && crate::hw::smartfan::can_follow(&fc.curve.sources)) {
+                        board += 1;
+                    }
+                }
+            }
+            engine::Origin::Gpu { gpu: g, .. } => {
+                if !snap.system.gpus.get(g).is_some_and(|d| d.vendor == Vendor::Amd && d.can_control) {
+                    continue;
+                }
+                gpu_total += 1;
+                if let Some(fc) = cfg.fans.get(&f.id) {
+                    let own = format!("gpu{g}");
+                    if fc.mode == FanMode::Fixed || (fc.mode == FanMode::Curve && (fc.curve.sources.is_empty() || fc.curve.sources.contains(&own))) {
+                        gpu += 1;
+                    }
+                }
             }
         }
     }
-    (keepable, total)
+    ((board, board_total), (gpu, gpu_total))
 }
 
 fn keep_curves_hint(cfg: &Config, snap: &Snapshot) -> String {
-    let (keepable, total) = keepable_fans(cfg, snap);
-    let now = match total {
-        0 => "No motherboard fan is plugged in.".to_string(),
-        _ => format!("Right now this covers {keepable} of your {total} motherboard fans."),
-    };
-    if snap.system.curve_kind == crate::hw::superio::KeepKind::Ite {
-        return format!(
-            "EXPERIMENTAL, never tried on a real board. Before it quits (or steps aside for an anti-cheat), CFUC sets up the fan chip's own curve for each motherboard fan you have on a curve or a fixed speed: a straight ramp that is meant to be at least as fast as your curve (so it can be louder, not quieter) and never lets the fan stop. Closing takes a few seconds longer, because each fan's speed is checked afterwards and a fan that slows down is handed back instead. Fans on an ITE chip other than the IT8655E count only once \"Allow fan control on untested ITE chips\" is on in Settings. While CFUC is closed nothing watches for overheating or lost sensors. The next time CFUC starts it gives the BIOS curve back first. {now}"
-        );
+    let ((board, board_total), (gpu, gpu_total)) = keepable_fans(cfg, snap);
+    let mut covers = Vec::new();
+    if snap.system.native_curves && board_total > 0 {
+        covers.push(format!("{board} of your {board_total} motherboard fans"));
     }
-    format!(
-        "Before it quits (or steps aside for an anti-cheat), CFUC writes a four-point copy of each curve into the fan chip, which then keeps following the temperature by itself. Motherboard fans only; graphics card fans go back to the card's own control. While CFUC is closed nothing watches for overheating or lost sensors. The next time CFUC starts it gives the BIOS curve back first. {now}"
-    )
+    if gpu_total > 0 {
+        covers.push(format!("{gpu} of your {gpu_total} Radeon fans"));
+    }
+    let now = if covers.is_empty() {
+        "No fan it could cover was found.".to_string()
+    } else {
+        format!("Right now this covers {}.", covers.join(" and "))
+    };
+    let mut text = String::new();
+    if snap.system.curve_kind == crate::hw::superio::KeepKind::Ite {
+        text += "EXPERIMENTAL, never tried on a real board. Before it quits (or steps aside for an anti-cheat), CFUC sets up the fan chip's own curve for each motherboard fan you have on a curve or a fixed speed: a straight ramp that is meant to be at least as fast as your curve (so it can be louder, not quieter) and never lets the fan stop. Closing takes a few seconds longer, because each fan's speed is checked afterwards and a fan that slows down is handed back instead. Fans on an ITE chip other than the IT8655E count only once \"Allow fan control on untested ITE chips\" is on in Settings. The next time CFUC starts it gives the BIOS curve back first.";
+    } else if snap.system.native_curves {
+        text += "Before it quits (or steps aside for an anti-cheat), CFUC writes a four-point copy of each curve into the fan chip, which then keeps following the temperature by itself. The next time CFUC starts it gives the BIOS curve back first.";
+    }
+    if gpu_total > 0 {
+        if !text.is_empty() {
+            text += " ";
+        }
+        text += "Radeon graphics cards: CFUC leaves your curve (or fixed speed) in the card itself, which keeps following it after CFUC closes, until Windows restarts or the graphics driver resets. The card applies it to its own temperature, so a curve that follows other sensors is followed on the card's temperature alone. This has only been tried against a simulated driver so far, not on a real Radeon card. The next time CFUC starts it gives the card's own curve back first.";
+    }
+    if snap.system.gpus.iter().any(|g| g.vendor == Vendor::Nvidia && g.can_control) {
+        text += " NVIDIA cards cannot do this (their driver takes a fixed speed only), so those fans always go back to the card. ";
+    }
+    format!("{text} Fans on Auto, and fans that follow only a sensor the chip or card cannot see, go back to the BIOS or the card. While CFUC is closed nothing watches for overheating or lost sensors. The Settings page shows what became of each fan the last time. {now}")
+        .replace("  ", " ")
 }
-
 enum ProfileAction {
     Apply(usize),
     Update(usize),
@@ -1600,23 +1639,37 @@ pub fn settings(ui: &mut Ui, st: &mut UiState, cfg: &mut Config, snap: &Snapshot
 
         card(ui, |ui| {
             card_title(ui, None, "Fan curves after CFUC closes", Some("Keep your curves working while CFUC is not running, for example while you play a game with anti-cheat."));
-            if snap.system.native_curves {
+            if keep_possible(snap) {
                 let hint = keep_curves_hint(cfg, snap);
                 toggle_row(ui, &mut cfg.general.keep_curves_on_exit, "Keep my fan curves running after CFUC closes", &hint);
                 ui.add_space(4.0);
+                if snap.system.native_curves {
                 let how = if snap.system.curve_kind == crate::hw::superio::KeepKind::Ite {
-                    "How it works: your fan chip (an ITE IT86xx) has a \"Smart Guardian\" curve of its own: one temperature input, a start temperature, a start speed, a slope and a full-speed temperature. CFUC fits one straight ramp to each curve that is never slower than the curve (its slope is made deliberately steeper than the chip's documentation calls for, because the chip's own output cannot be read back) and never lets the fan stop. The chip follows the temperature input the BIOS chose for that header, a board sensor rather than the processor's own, so a curve that follows the processor is moved down by the difference CFUC sees plus 5 degrees, and full speed is set ten degrees under the processor's limit. After switching a fan over, CFUC watches its tachometer for a few seconds and puts back any fan that slowed down or stopped. Nothing is written to flash memory, and a restart of the PC brings the BIOS curve back on its own. Nobody has tried this on a real ITE board yet, the author included: switch it on at your own risk, watch your temperatures the first time, and if you can, run cfuc-diag smartfan and tell us how it went."
+                    "How it works: your fan chip (an ITE IT86xx) has a \"Smart Guardian\" curve of its own: one temperature input, a start temperature, a start speed, a slope and a full-speed temperature. CFUC fits one straight ramp to each curve that is never slower than the curve (its slope is made deliberately steeper than the chip's documentation calls for, because the chip's own output cannot be read back) and never lets the fan stop. The chip follows the temperature input the BIOS chose for that header, a board sensor rather than the processor's own, so a curve that follows the processor is moved down by the difference CFUC sees plus 5 degrees, and full speed is set ten degrees under the processor's limit. That input can lag behind the processor when it works hard, and one straight ramp cannot copy every bend of a curve, so the fan can run at a different speed than your curve at a given temperature (the ramp errs on the fast side, but this has not been measured on a real board). After switching a fan over, CFUC watches its tachometer for a few seconds and puts back any fan that slowed down or stopped. Nothing is written to flash memory, and a restart of the PC brings the BIOS curve back on its own. Nobody has tried this on a real ITE board yet, the author included: switch it on at your own risk, watch your temperatures the first time, and if you can, run cfuc-diag smartfan and tell us how it went."
                 } else {
                     "How it works: your fan chip (a Nuvoton NCT6798D/NCT6799D) can follow a curve of its own, the same way the BIOS curve works. CFUC reduces each curve to the chip's four points, writes them when you quit and takes the BIOS values back the next time it starts. The chip reads the processor temperature from its own input, which read about 8 degrees below CFUC's figure on the board it was tried on, so CFUC moves the curve down by the difference it sees when it closes (never more than 10 degrees, never upwards). Nothing is written to the BIOS or to flash memory, and a restart of the PC brings the BIOS curve back on its own. This is new and has been tried on one board only, at idle and light load: watch your temperatures the first time."
                 };
                 ui.add(egui::Label::new(small_dim(how)).wrap());
+                }
+                if snap.system.gpus.iter().any(|g| g.vendor == Vendor::Amd && g.can_control) {
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(small_dim(
+                            "How it works on a Radeon card: the card's driver takes a fan curve of its own (usually five points). When CFUC closes it writes your curve there, cut down to the card's points, with full speed from 88 degrees on (where CFUC's own safety takes over while it runs); a fixed speed stays as the flat curve that holds it. The card keeps following it until Windows restarts, the graphics driver resets or CFUC starts again, which gives the card's own curve back first. The card applies the curve to its own temperature reading (which may be the hot spot, higher than the edge temperature CFUC shows), so it can run faster than your curve, not slower. Not tried on a real Radeon card yet.",
+                        ))
+                        .wrap(),
+                    );
+                }
             } else {
                 ui.add(
                     egui::Label::new(small_dim(
-                        "Your fan chip cannot do this. It needs a Nuvoton NCT6798D or NCT6799D, or an ITE IT8613E, IT8620E, IT8625E, IT8628E, IT8655E, IT8665E, IT8686E, IT8688E, IT8689E or IT8696E: the chips whose own curve CFUC knows how to set. Only the Nuvoton one has been read and checked on real hardware.",
+                        "Your fan chip cannot do this, and no Radeon graphics card with fan control was found. The fan chip needs to be a Nuvoton NCT6798D or NCT6799D, or an ITE IT8613E, IT8620E, IT8625E, IT8628E, IT8655E, IT8665E, IT8686E, IT8688E, IT8689E or IT8696E: the chips whose own curve CFUC knows how to set. Only the Nuvoton one has been read and checked on real hardware.",
                     ))
                     .wrap(),
                 );
+            }
+            if let Some(last) = &snap.last_close {
+                last_close_block(ui, last);
             }
         });
         ui.add_space(GAP - 8.0);
@@ -1753,7 +1806,7 @@ pub fn settings(ui: &mut Ui, st: &mut UiState, cfg: &mut Config, snap: &Snapshot
                 "CPU cooler fans and pumps cannot be stopped and have a minimum speed.",
                 "If a temperature sensor stops answering, the fans that depend on it go to full speed.",
                 "Near the CPU's thermal limit every controlled motherboard fan goes to full speed.",
-                "On exit, a crash, or Quit from the tray, every fan is handed back to the BIOS or the graphics card.",
+                "On exit, a crash, or Quit from the tray, every fan is handed back to the BIOS or the graphics card, except the fans left on a curve of their own by \"Keep my fan curves running after CFUC closes\" (off unless you switch it on).",
                 "If CFUC is force-closed from Task Manager it cannot hand fans back at that moment: they hold their last speed until CFUC next starts (it restores them first thing) or the PC restarts.",
             ] {
                 ui.horizontal(|ui| {
@@ -1793,6 +1846,31 @@ fn open_link(ui: &Ui, url: &str) {
     ui.ctx().open_url(egui::OpenUrl::new_tab(url));
 }
 
+/// "(3 hours ago)" for a time in seconds since 1970; nothing when it is unknown.
+fn ago_text(when: u64) -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    if when == 0 || now < when {
+        return String::new();
+    }
+    let s = now - when;
+    let plural = |n: u64, unit: &str| format!(" ({n} {unit}{} ago)", if n == 1 { "" } else { "s" });
+    match s {
+        0..=89 => " (just now)".to_string(),
+        90..=5399 => plural((s + 30) / 60, "minute"),
+        5400..=129_599 => plural((s + 1800) / 3600, "hour"),
+        _ => plural((s + 43_200) / 86_400, "day"),
+    }
+}
+
+/// What became of every fan the last time CFUC closed or paused, and why.
+fn last_close_block(ui: &mut Ui, last: &engine::LastClose) {
+    ui.add_space(8.0);
+    let what = if last.how == "paused" { "paused" } else { "closed" };
+    ui.label(RichText::new(format!("What became of your fans when CFUC last {what}{}", ago_text(last.when))).color(TEXT).size(13.0));
+    for line in &last.lines {
+        ui.add(egui::Label::new(small_dim(format!("•  {line}"))).wrap());
+    }
+}
 /// Plain-text description of this PC and this build, for bug reports. It holds
 /// hardware names only: no user name, no serial numbers, no file paths.
 fn system_report(snap: &Snapshot) -> String {
@@ -1857,6 +1935,12 @@ fn system_report(snap: &Snapshot) -> String {
         out += &format!("Fan problem ({}): {}\n", f.hw_label, f.problem.as_deref().unwrap_or_default());
     }
     out += &format!("Other fan/lighting software running: {}\n", join(&running));
+    if let Some(last) = &snap.last_close {
+        out += &format!("Last time CFUC {}{}:\n", if last.how == "paused" { "paused" } else { "closed" }, ago_text(last.when));
+        for line in &last.lines {
+            out += &format!("  {line}\n");
+        }
+    }
     for n in &s.notes {
         out += &format!("Note: {n}\n");
     }

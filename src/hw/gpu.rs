@@ -68,6 +68,25 @@ pub fn short_name(name: &str) -> String {
     if s.is_empty() { name.trim().to_string() } else { s.to_string() }
 }
 
+/// What a graphics card's fan should go on doing after CFUC has closed, for the
+/// cards whose driver keeps a fan curve of its own (Radeon).
+#[derive(Clone, Debug, PartialEq)]
+pub enum GpuKeep {
+    /// A fixed speed, percent.
+    Fixed { duty: f32 },
+    /// The user's curve: [temperature C, duty %] points.
+    Curve {
+        points: Vec<[f32; 2]>,
+        /// The lowest speed the curve may ask for, percent (the fan's stall floor).
+        floor: f32,
+        /// The fan may stop at low temperatures (the card's Zero-RPM mode comes back).
+        may_stop: bool,
+        /// Full speed from this temperature on, whatever the curve says; it stands
+        /// in for CFUC's own thermal rail, which cannot run once CFUC is closed.
+        critical: f32,
+    },
+}
+
 /// One driver family and the cards it serves.
 pub trait GpuBackend: Send {
     fn gpus(&self) -> &[GpuDesc];
@@ -82,6 +101,15 @@ pub trait GpuBackend: Send {
     /// Fans currently under manual control: (gpu index, fan index).
     fn controlled(&self) -> Vec<(usize, u32)>;
     fn restore_all(&mut self);
+    /// Leaves a fan running on a curve of its own in the card, so it keeps
+    /// following it after CFUC has closed, instead of going back to the card's
+    /// own curve. Returns how many points the card's curve has. The fan stays on
+    /// the record that lets the next start give the card's own curve back, and
+    /// [`GpuBackend::restore_all`] leaves it alone. The default is for drivers
+    /// that have no curve to keep (NVIDIA's takes a fixed speed only).
+    fn keep_curve(&mut self, _gpu: usize, _fan: u32, _keep: &GpuKeep) -> Result<usize, String> {
+        Err("this card's driver has no fan curve that CFUC can leave behind".into())
+    }
     /// Lines for the diagnostics tool: everything the driver says about each card.
     fn report(&self) -> Vec<String>;
 }
@@ -202,6 +230,11 @@ impl Gpus {
         for b in &mut self.backends {
             b.restore_all();
         }
+    }
+
+    pub fn keep_curve(&mut self, gpu: usize, fan: u32, keep: &GpuKeep) -> Result<usize, String> {
+        let (b, l) = self.at(gpu).ok_or_else(|| "no such graphics card".to_string())?;
+        self.backends[b].keep_curve(l, fan, keep)
     }
 
     pub fn report(&self) -> Vec<String> {

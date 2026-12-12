@@ -230,7 +230,7 @@ pub fn create_tray(shared: Arc<Shared>) -> bool {
     let menu = Menu::new();
     let open = MenuItem::new("Open CFUC", true, None);
     let pause = MenuItem::new("Pause / resume for gaming", true, None);
-    let quit = MenuItem::new("Quit (fans return to automatic)", true, None);
+    let quit = MenuItem::new("Quit CFUC", true, None);
     if menu.append_items(&[&open, &pause, &PredefinedMenuItem::separator(), &quit]).is_err() {
         return false;
     }
