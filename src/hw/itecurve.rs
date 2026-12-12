@@ -135,7 +135,8 @@ pub fn pick_map(sources: &[String], own: u8, count: u8) -> Option<(u8, bool)> {
     }
     sources.iter().find_map(|s| {
         let n: u8 = s.strip_prefix("mb:ite")?.parse().ok()?;
-        (n >= 1 && n <= count).then_some((n - 1, false))
+        // Lazily: `n - 1` must not be evaluated for n == 0 (it overflows in debug builds).
+        (n >= 1 && n <= count).then(|| (n - 1, false))
     })
 }
 
